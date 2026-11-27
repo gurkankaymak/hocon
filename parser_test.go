@@ -1631,6 +1631,48 @@ func TestConcatenations(t *testing.T) {
 		}})
 	})
 
+	t.Run("keep the referenced object unchanged if its nested objects are merged with the concatenated object", func(t *testing.T) {
+		got, err := ParseString("defaults { db { host = localhost, port = 5432 } }\n" +
+			"prod = ${defaults} { db { host = prod } }\n" +
+			"staging = ${defaults} { db { port = 6543 } }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"defaults": Object{"db": Object{"host": String("localhost"), "port": Int(5432)}},
+			"prod":     Object{"db": Object{"host": String("prod"), "port": Int(5432)}},
+			"staging":  Object{"db": Object{"host": String("localhost"), "port": Int(6543)}},
+		}})
+	})
+
+	t.Run("keep the referenced object unchanged if it is merged in the middle of a concatenation", func(t *testing.T) {
+		got, err := ParseString("z = { n = { q = 2 } }\nx = { a = 1 } ${z} { n = { p = 1 } }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"z": Object{"n": Object{"q": Int(2)}},
+			"x": Object{"a": Int(1), "n": Object{"q": Int(2), "p": Int(1)}},
+		}})
+	})
+
+	t.Run("keep a referenced object concatenation unchanged if it is extended with another object", func(t *testing.T) {
+		got, err := ParseString("base = { db { host = localhost } }\n" +
+			"a = ${base} { db { host = a } }\n" +
+			"b = ${a} { db { port = 1 } }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"base": Object{"db": Object{"host": String("localhost")}},
+			"a":    Object{"db": Object{"host": String("a")}},
+			"b":    Object{"db": Object{"host": String("a"), "port": Int(1)}},
+		}})
+	})
+
+	t.Run("merge an object with a nested reference to the same object", func(t *testing.T) {
+		got, err := ParseString("b = { f = { h = 1 } }\nx = ${b} { f = ${b} }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"b": Object{"f": Object{"h": Int(1)}},
+			"x": Object{"f": Object{"h": Int(1), "f": Object{"h": Int(1)}}},
+		}})
+	})
+
 	t.Run("concatenate the arrays with a substitution in the middle", func(t *testing.T) {
 		got, err := ParseString("x : [2, 3]\na : [1] ${x} [4]")
 		assertNoError(t, err)
