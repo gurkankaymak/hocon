@@ -748,6 +748,16 @@ func TestResolve(t *testing.T) {
 		assertDeepEqual(t, got, &Config{Object{"namespace": Object{"key": String("value"), "other": String("value")}}})
 	})
 
+	t.Run("keep the value of the fallback config if the current config overrides it with an unresolved optional substitution", func(t *testing.T) {
+		mainConfig, err := ParseStringUnresolved("port = ${?nonExisting}")
+		assertNoError(t, err)
+		fallbackConfig, err := ParseString("port = 8080")
+		assertNoError(t, err)
+		got, err := mainConfig.WithFallback(fallbackConfig).Resolve()
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"port": Int(8080)}})
+	})
+
 	t.Run("return an error if a required substitution cannot be resolved", func(t *testing.T) {
 		config, err := ParseStringUnresolved("a = ${nonExisting}")
 		assertNoError(t, err)

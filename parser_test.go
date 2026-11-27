@@ -802,6 +802,18 @@ func TestMergeObjects(t *testing.T) {
 		mergeObjects(existing, new)
 		assertDeepEqual(t, existing, expected)
 	})
+
+	t.Run("keep the existing value as the fallback if the new value is a substitution", func(t *testing.T) {
+		substitution := &Substitution{path: "x", optional: true}
+		existing := Object{"b": Int(5), "c": Object{"e": Int(5)}}
+		new := Object{"b": substitution, "c": substitution}
+		expected := Object{
+			"b": &valueWithAlternative{value: Int(5), alternative: substitution},
+			"c": &valueWithAlternative{value: Object{"e": Int(5)}, alternative: substitution},
+		}
+		mergeObjects(existing, new)
+		assertDeepEqual(t, existing, expected)
+	})
 }
 
 func TestResolveSubstitutions(t *testing.T) {
@@ -1147,6 +1159,25 @@ func TestOmitUnresolvedOptionalSubstitutions(t *testing.T) {
 		got, err := ParseString("a = { y = 1 }\na = ${?nonExisting}")
 		assertNoError(t, err)
 		assertDeepEqual(t, got, &Config{Object{"a": Object{"y": Int(1)}}})
+	})
+
+	t.Run("keep the previous value if a path expression is overridden with an unresolved optional substitution", func(t *testing.T) {
+		got, err := ParseString("akka.loglevel = INFO\nakka.loglevel = ${?nonExisting}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"akka": Object{"loglevel": String("INFO")}}})
+	})
+
+	t.Run("keep the previous value of an object field if it is overridden with an unresolved optional substitution through a path expression", func(t *testing.T) {
+		got, err := ParseString("db { host = localhost, port = 5432 }\ndb.host = ${?nonExisting}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"db": Object{"host": String("localhost"), "port": Int(5432)}}})
+	})
+
+	t.Run("override the previous value of a path expression with a resolved optional substitution", func(t *testing.T) {
+		t.Setenv("TEST_ENV", "DEBUG")
+		got, err := ParseString("akka.loglevel = INFO\nakka.loglevel = ${?TEST_ENV}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"akka": Object{"loglevel": String("DEBUG")}}})
 	})
 
 	t.Run("resolve to the object if an unresolved optional substitution is overridden with an object", func(t *testing.T) {

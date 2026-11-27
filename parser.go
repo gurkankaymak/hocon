@@ -703,6 +703,8 @@ func mergeObjects(existing Object, new Object) {
 			existingObj := existingValue.(Object)
 			mergeObjects(existingObj, value.(Object))
 			value = existingObj
+		} else if substitution, isSubstitution := value.(*Substitution); isSubstitution && ok && existingValue != nil {
+			value = &valueWithAlternative{value: existingValue, alternative: substitution}
 		}
 		if value != nil {
 			existing[key] = value
