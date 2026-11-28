@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"text/scanner"
@@ -801,7 +802,11 @@ func (p *parser) parseIncludedResource() (Object, error) {
 		baseDir = p.rootDir
 	}
 
-	includePath := path.Join(baseDir, includeToken.path)
+	includePath := includeToken.path
+	if includeToken.classpath || !filepath.IsAbs(includePath) {
+		// an absolute file path is used as it is, while a classpath() path is always relative to the classpath root
+		includePath = path.Join(baseDir, includePath)
+	}
 
 	includePaths := []string{includePath}
 	if path.Ext(includePath) == "" {

@@ -2016,6 +2016,25 @@ func TestParseIncludedResource(t *testing.T) {
 		assertNoError(t, err)
 		assertDeepEqual(t, got, &Config{Object{"root-value": Int(1), "mid-value": Int(2), "leaf-value": Int(3)}})
 	})
+
+	t.Run("use an absolute include path as it is instead of resolving it against the directory of the including file", func(t *testing.T) {
+		dir := t.TempDir()
+		absPath := dir + "/abs.conf"
+		assertNoError(t, os.WriteFile(absPath, []byte("a = 1\ninclude \"sibling.conf\""), 0o600))
+		assertNoError(t, os.WriteFile(dir+"/sibling.conf", []byte("b = 2"), 0o600))
+
+		for _, include := range []string{`include "%s"`, `include file("%s")`, `include required(file("%s"))`} {
+			got, err := ParseString(fmt.Sprintf(include, absPath))
+			assertNoError(t, err)
+			assertDeepEqual(t, got, &Config{Object{"a": Int(1), "b": Int(2)}})
+		}
+	})
+
+	t.Run("resolve a classpath include that starts with a slash against the classpath root", func(t *testing.T) {
+		got, err := ParseString(`include required(classpath("/testdata/x.conf"))`)
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": Int(1), "x": Int(7), "y": String("foo")}})
+	})
 }
 
 func TestExtractArray(t *testing.T) {
