@@ -1367,6 +1367,79 @@ func TestSelfReferentialSubstitutions(t *testing.T) {
 		assertError(t, err, errors.New("could not resolve substitution: ${c} to a value"))
 		assertNil(t, got)
 	})
+
+	// the fields are resolved in the random order of the map iteration, so the inputs are parsed repeatedly
+	parseRepeatedly := func(t *testing.T, input string, expected *Config) {
+		t.Helper()
+		for i := 0; i < 50; i++ {
+			got, err := ParseString(input)
+			assertNoError(t, err)
+			assertDeepEqual(t, got, expected)
+		}
+	}
+
+	t.Run("append to the previous array value of the key", func(t *testing.T) {
+		parseRepeatedly(t, "a = [1]\na = ${a} [2]", &Config{Object{"a": Array{Int(1), Int(2)}}})
+	})
+
+	t.Run("append to the previous string value of the key", func(t *testing.T) {
+		parseRepeatedly(t, "path = \"a:b:c\"\npath = ${path}\":d\"", &Config{Object{"path": String("a:b:c:d")}})
+	})
+
+	t.Run("resolve a self-reference to the previous object value of the key", func(t *testing.T) {
+		parseRepeatedly(t, "foo = { a = 1 }\nfoo = ${foo}", &Config{Object{"foo": Object{"a": Int(1)}}})
+	})
+
+	t.Run("merge an object into the previous object value of the key", func(t *testing.T) {
+		parseRepeatedly(t, "b = { c = 1 }\nb = ${b} { d = 2 }", &Config{Object{"b": Object{"c": Int(1), "d": Int(2)}}})
+	})
+
+	t.Run("keep the previous value of the key for an optional self-reference", func(t *testing.T) {
+		parseRepeatedly(t, "a = 1\na = ${?a}", &Config{Object{"a": Int(1)}})
+	})
+
+	t.Run("resolve a chain of self-references", func(t *testing.T) {
+		parseRepeatedly(t, "a = 1\na = ${a} 2\na = ${a} 3", &Config{Object{"a": String("1 2 3")}})
+	})
+
+	t.Run("resolve a self-reference of a path expression", func(t *testing.T) {
+		parseRepeatedly(t, "x.a = 1\nx.a = ${x.a} 2", &Config{Object{"x": Object{"a": String("1 2")}}})
+	})
+
+	t.Run("resolve a self-reference to a child of the previous value of the key", func(t *testing.T) {
+		parseRepeatedly(t, "foo = { a = { c = 1 } }\nfoo = ${foo.a}\nfoo = { a = 2 }", &Config{Object{"foo": Object{"a": Int(2), "c": Int(1)}}})
+	})
+
+	t.Run("resolve a self-referential key that is also referenced from another field", func(t *testing.T) {
+		parseRepeatedly(t, "x = ${a}\na = [1]\na = ${a} [2]", &Config{Object{"x": Array{Int(1), Int(2)}, "a": Array{Int(1), Int(2)}}})
+	})
+
+	t.Run("resolve a self-reference to a child that is also referenced from another field", func(t *testing.T) {
+		parseRepeatedly(t, "x = ${foo.a}\nfoo = { a = { c = 1 } }\nfoo = ${foo.a}", &Config{Object{
+			"x":   Object{"c": Int(1)},
+			"foo": Object{"a": Object{"c": Int(1)}, "c": Int(1)},
+		}})
+	})
+
+	t.Run("resolve a self-reference through another field", func(t *testing.T) {
+		parseRepeatedly(t, "a = 1\na = ${b}\nb = ${a}", &Config{Object{"a": Int(1), "b": Int(1)}})
+	})
+
+	t.Run("return an error for a reference to the key inside an object of its new value", func(t *testing.T) {
+		for i := 0; i < 50; i++ {
+			got, err := ParseString("a = 1\na = { b = ${a} }")
+			assertError(t, err, errors.New("detected substitution cycle: ${a}"))
+			assertNil(t, got)
+		}
+	})
+
+	t.Run("return an error if the previous value of a self-referential key refers to the key", func(t *testing.T) {
+		for i := 0; i < 50; i++ {
+			got, err := ParseString("a = { b = ${a} }\na = ${a}")
+			assertError(t, err, errors.New("detected substitution cycle: ${a}"))
+			assertNil(t, got)
+		}
+	})
 }
 
 func TestDuplicateKeysWithSubstitutions(t *testing.T) {

@@ -522,6 +522,7 @@ func rawString(value Value) string {
 type valueWithAlternative struct {
 	value       Value
 	alternative Value
+	state       resolutionState
 }
 
 func (s *valueWithAlternative) Type() Type { return valueWithAlternativeType }
