@@ -758,6 +758,16 @@ func TestResolve(t *testing.T) {
 		assertDeepEqual(t, got, &Config{Object{"port": Int(8080)}})
 	})
 
+	t.Run("merge an object of the current config into a substitution of the fallback config that resolves to an object", func(t *testing.T) {
+		mainConfig, err := ParseStringUnresolved("x { k = 1 }")
+		assertNoError(t, err)
+		fallbackConfig, err := ParseStringUnresolved("defaults { a = 1 }\nx = ${defaults}")
+		assertNoError(t, err)
+		got, err := mainConfig.WithFallback(fallbackConfig).Resolve()
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"defaults": Object{"a": Int(1)}, "x": Object{"a": Int(1), "k": Int(1)}}})
+	})
+
 	t.Run("return an error if a required substitution cannot be resolved", func(t *testing.T) {
 		config, err := ParseStringUnresolved("a = ${nonExisting}")
 		assertNoError(t, err)

@@ -814,6 +814,33 @@ func TestMergeObjects(t *testing.T) {
 		mergeObjects(existing, new)
 		assertDeepEqual(t, existing, expected)
 	})
+
+	t.Run("keep the existing unresolved value as the fallback if the new value is an object", func(t *testing.T) {
+		substitution := &Substitution{path: "x", optional: false}
+		existing := Object{"b": substitution, "c": Int(5)}
+		new := Object{"b": Object{"e": Int(1)}, "c": Object{"e": Int(1)}}
+		expected := Object{
+			"b": &valueWithAlternative{value: substitution, alternative: Object{"e": Int(1)}},
+			"c": Object{"e": Int(1)},
+		}
+		mergeObjects(existing, new)
+		assertDeepEqual(t, existing, expected)
+	})
+
+	t.Run("keep the existing value as the fallback of a new concatenation and below the definitions of a new value with alternative", func(t *testing.T) {
+		substitution := &Substitution{path: "x", optional: true}
+		existing := Object{"b": Object{"e": Int(5)}, "c": Object{"e": Int(5)}}
+		new := Object{
+			"b": concatenation{Object{"f": Int(1)}, String(" "), substitution},
+			"c": &valueWithAlternative{value: Object{"f": Int(1)}, alternative: substitution},
+		}
+		expected := Object{
+			"b": &valueWithAlternative{value: Object{"e": Int(5)}, alternative: concatenation{Object{"f": Int(1)}, String(" "), substitution}},
+			"c": &valueWithAlternative{value: Object{"e": Int(5), "f": Int(1)}, alternative: substitution},
+		}
+		mergeObjects(existing, new)
+		assertDeepEqual(t, existing, expected)
+	})
 }
 
 func TestResolveSubstitutions(t *testing.T) {
@@ -1436,6 +1463,75 @@ func TestDuplicateKeysWithSubstitutions(t *testing.T) {
 		assertNoError(t, err)
 		assertDeepEqual(t, got, &Config{Object{"b": Int(1)}})
 	})
+
+	t.Run("merge a later object into an earlier concatenation of a substitution and an object", func(t *testing.T) {
+		got, err := ParseString("d = { host = h, port = 80 }\nx = ${d} { port = 8080 }\nx = { timeout = 5 }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"d": Object{"host": String("h"), "port": Int(80)},
+			"x": Object{"host": String("h"), "port": Int(8080), "timeout": Int(5)},
+		}})
+	})
+
+	t.Run("merge a later object into the earlier object after an unresolved optional override", func(t *testing.T) {
+		got, err := ParseString("server = { host = localhost }\nserver = ${?nonExisting}\nserver = { port = 80 }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"server": Object{"host": String("localhost"), "port": Int(80)}}})
+	})
+
+	t.Run("merge a later object into an earlier optional override that resolves to an object", func(t *testing.T) {
+		got, err := ParseString("a = 1\na = ${?x}\na = { b = 1 }\nx = { c = 2 }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": Object{"b": Int(1), "c": Int(2)}, "x": Object{"c": Int(2)}}})
+	})
+
+	t.Run("override an earlier string concatenation with a later object", func(t *testing.T) {
+		got, err := ParseString("x = 5\na = foo ${x}\na = { b = 1 }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"x": Int(5), "a": Object{"b": Int(1)}}})
+	})
+
+	t.Run("merge a path expression into an earlier substitution that resolves to an object", func(t *testing.T) {
+		got, err := ParseString("defaults = { timeout = 5, retries = 3 }\nx = ${defaults}\nx.timeout = 10\nx.delay = 1")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"defaults": Object{"timeout": Int(5), "retries": Int(3)},
+			"x":        Object{"timeout": Int(10), "retries": Int(3), "delay": Int(1)},
+		}})
+	})
+
+	t.Run("merge an object block into an earlier substitution that resolves to an object", func(t *testing.T) {
+		got, err := ParseString("defaults = { timeout = 5, retries = 3 }\nx = ${defaults}\nx { timeout = 10 }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"defaults": Object{"timeout": Int(5), "retries": Int(3)},
+			"x":        Object{"timeout": Int(10), "retries": Int(3)},
+		}})
+	})
+
+	t.Run("resolve a path expression to an object if the earlier substitution is unresolved", func(t *testing.T) {
+		got, err := ParseString("x = ${?nonExisting}\nx.k = 1")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"x": Object{"k": Int(1)}}})
+	})
+
+	t.Run("merge a nested object block into an earlier nested substitution that resolves to an object", func(t *testing.T) {
+		got, err := ParseString("a { b = ${x} }\na { b { c = 1 } }\nx = { d = 2 }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": Object{"b": Object{"c": Int(1), "d": Int(2)}}, "x": Object{"d": Int(2)}}})
+	})
+
+	t.Run("merge a later object concatenation in another block of the same object into the earlier object", func(t *testing.T) {
+		got, err := ParseString("p { k = { c = 1 } }\np { k = { d = 2 } ${x} }\nx = { e = 3 }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"p": Object{"k": Object{"c": Int(1), "d": Int(2), "e": Int(3)}}, "x": Object{"e": Int(3)}}})
+	})
+
+	t.Run("apply the definitions of a key in a later block of the same object on top of its earlier value", func(t *testing.T) {
+		got, err := ParseString("p { k = { c = 1 } }\np {\n  k = { d = 2 }\n  k = ${?nonExisting}\n}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"p": Object{"k": Object{"c": Int(1), "d": Int(2)}}}})
+	})
 }
 
 func TestComments(t *testing.T) {
@@ -1798,6 +1894,12 @@ func TestConcatenations(t *testing.T) {
 			"b": Object{"f": Object{"h": Int(1)}},
 			"x": Object{"f": Object{"h": Int(1), "f": Object{"h": Int(1)}}},
 		}})
+	})
+
+	t.Run("merge a later object into an earlier object concatenation", func(t *testing.T) {
+		got, err := ParseString("a = { b = 1 } { c = 2 }\na = { d = 3 }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": Object{"b": Int(1), "c": Int(2), "d": Int(3)}}})
 	})
 
 	t.Run("concatenate the arrays with a substitution in the middle", func(t *testing.T) {

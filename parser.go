@@ -607,13 +607,10 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 			}
 
 			if existingValue, ok := object[key]; ok {
-				if existingValue.Type() == ObjectType {
-					mergeObjects(existingValue.(Object), extractedObject)
-					extractedObject = existingValue.(Object)
-				}
+				object[key] = overrideValue(existingValue, extractedObject)
+			} else {
+				object[key] = extractedObject
 			}
-
-			object[key] = extractedObject
 		}
 
 		lookBack := func(value Value) Value { return value }
@@ -649,14 +646,7 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 			}
 
 			if existingValue, ok := object[key]; ok && !keepPrevious {
-				if existingValue.Type() == ObjectType && value.Type() == ObjectType {
-					mergeObjects(existingValue.(Object), value.(Object))
-					value = existingValue
-				} else if value.Type() == SubstitutionType || (existingValue.Type() == SubstitutionType && value.Type() == ObjectType) {
-					// whether the later value overrides the existing one, merges into it or falls back to it
-					// depends on what the substitutions resolve to
-					value = &valueWithAlternative{value: existingValue, alternative: value}
-				}
+				value = overrideValue(existingValue, value)
 			}
 
 			object[key] = value
@@ -738,18 +728,42 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 
 func mergeObjects(existing Object, new Object) {
 	for key, value := range new {
-		existingValue, ok := existing[key]
-		if ok && existingValue != nil && existingValue.Type() == ObjectType && value != nil &&
-			value.Type() == ObjectType {
-			existingObj := existingValue.(Object)
-			mergeObjects(existingObj, value.(Object))
-			value = existingObj
-		} else if substitution, isSubstitution := value.(*Substitution); isSubstitution && ok && existingValue != nil {
-			value = &valueWithAlternative{value: existingValue, alternative: substitution}
+		if existingValue, ok := existing[key]; ok && existingValue != nil && value != nil {
+			value = overrideValue(existingValue, value)
 		}
 		if value != nil {
 			existing[key] = value
 		}
+	}
+}
+
+// overrideValue returns the value of a key that is defined with the existing value and then again with the new one:
+//   - a new object is merged into an existing object, and kept as the alternative of an existing value that is not
+//     resolved yet (a substitution, a concatenation or a value with alternative), to be merged into it if that
+//     resolves to an object
+//   - a new substitution or concatenation keeps the existing value as the fallback for an undefined result, or to be
+//     merged into if both resolve to objects
+//   - the definitions of a new value with alternative (a key defined more than once) are applied on top of the
+//     existing value
+//   - any other new value overrides the existing one
+func overrideValue(existing, new Value) Value {
+	switch v := new.(type) {
+	case Object:
+		switch existing.Type() {
+		case ObjectType:
+			mergeObjects(existing.(Object), v)
+			return existing
+		case SubstitutionType, ConcatenationType, valueWithAlternativeType:
+			return &valueWithAlternative{value: existing, alternative: v}
+		}
+
+		return v
+	case *Substitution, concatenation:
+		return &valueWithAlternative{value: existing, alternative: v}
+	case *valueWithAlternative:
+		return &valueWithAlternative{value: overrideValue(existing, v.value), alternative: v.alternative}
+	default:
+		return new
 	}
 }
 
