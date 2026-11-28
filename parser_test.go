@@ -1406,6 +1406,36 @@ func TestDuplicateKeysWithSubstitutions(t *testing.T) {
 		assertNoError(t, err)
 		assertDeepEqual(t, got, &Config{Object{"a": Object{"y": Int(1), "w": Int(1)}, "z": Object{"w": Int(1)}}})
 	})
+
+	t.Run("merge a later substitution concatenated with an object on the same line into the earlier object", func(t *testing.T) {
+		got, err := ParseString("a = { c = 1 }\na = ${x} { d = 2 }\nx = { e = 3 }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": Object{"c": Int(1), "d": Int(2), "e": Int(3)}, "x": Object{"e": Int(3)}}})
+	})
+
+	t.Run("merge a later substitution concatenated with an object on the same line into the earlier substitution", func(t *testing.T) {
+		got, err := ParseString("x = { e = 3 }\na = ${x}\na = ${x} { d = 2 }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": Object{"d": Int(2), "e": Int(3)}, "x": Object{"e": Int(3)}}})
+	})
+
+	t.Run("override the earlier substitution with a later string concatenation that starts with a substitution", func(t *testing.T) {
+		got, err := ParseString("x = p\ny = q\na = ${x}\na = ${y} suffix")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"x": String("p"), "y": String("q"), "a": String("q suffix")}})
+	})
+
+	t.Run("override the earlier value with a later string concatenation that starts with an unresolved optional substitution", func(t *testing.T) {
+		got, err := ParseString("a = default\na = ${?nonExisting} suffix")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": String(" suffix")}})
+	})
+
+	t.Run("keep the earlier value if it is overridden with a concatenation of unresolved optional substitutions", func(t *testing.T) {
+		got, err := ParseString("b = 1\nb = ${?nonExisting1}${?nonExisting2}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"b": Int(1)}})
+	})
 }
 
 func TestComments(t *testing.T) {

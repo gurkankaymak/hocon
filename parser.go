@@ -236,16 +236,17 @@ func processSubstitution(root Object, value Value, visitedPaths map[string]bool,
 	return nil
 }
 
-// processValueWithAlternative resolves the alternative first: if it is an unresolved optional substitution
-// the original value is resolved instead, if it resolves to an object it is merged into the original value
-// when that resolves to an object too, otherwise it overrides the original value, which is not resolved
+// processValueWithAlternative resolves the alternative first: if it is undefined (an unresolved optional
+// substitution, or a concatenation of only such substitutions) the original value is resolved instead,
+// if it resolves to an object it is merged into the original value when that resolves to an object too,
+// otherwise it overrides the original value, which is not resolved
 func processValueWithAlternative(root Object, withAlternative *valueWithAlternative, visitedPaths map[string]bool, resolveFunc func(value Value)) error {
 	alternative := withAlternative.alternative
 	if err := processSubstitution(root, alternative, visitedPaths, func(v Value) { alternative = v }); err != nil {
 		return err
 	}
 
-	if alternative == nil {
+	if isUndefined(alternative) {
 		// fall back to the original value, which may itself be or contain a substitution
 		resolveFunc(withAlternative.value)
 		return processSubstitution(root, withAlternative.value, visitedPaths, resolveFunc)
@@ -687,8 +688,15 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 				break
 			}
 
-			parts := object[key].(concatenation)
-			parts[len(parts)-1] = lookBack(parts[len(parts)-1])
+			// the parts follow the earlier value of the key in the alternative if the key is defined again on this line
+			parts, ok := object[key].(concatenation)
+			if withAlternative, isWithAlternative := object[key].(*valueWithAlternative); isWithAlternative {
+				parts, ok = withAlternative.alternative.(concatenation)
+			}
+
+			if ok {
+				parts[len(parts)-1] = lookBack(parts[len(parts)-1])
+			}
 		}
 
 		if parenthesisBalanced && len(isSubObject) > 0 && isSubObject[0] {
@@ -959,10 +967,11 @@ func (p *parser) checkAndConcatenate(object Object, key string) (bool, error) {
 			return false, err
 		}
 
-		if lastValue.Type() == ConcatenationType {
-			object[key] = append(lastValue.(concatenation), String(lastConsumedWhitespaces), value)
+		if withAlternative, ok := lastValue.(*valueWithAlternative); ok {
+			// the key is defined again on this line, the rest of the line belongs to the new value
+			withAlternative.alternative = concatenate(withAlternative.alternative, lastConsumedWhitespaces, value)
 		} else {
-			object[key] = concatenation{lastValue, String(lastConsumedWhitespaces), value}
+			object[key] = concatenate(lastValue, lastConsumedWhitespaces, value)
 		}
 
 		return true, nil
@@ -980,14 +989,19 @@ func (p *parser) checkConcatenation(lastValue Value) (Value, error) {
 			return nil, err
 		}
 
-		if lastValue.Type() == ConcatenationType {
-			return append(lastValue.(concatenation), String(lastConsumedWhitespaces), value), nil
-		} else {
-			return concatenation{lastValue, String(lastConsumedWhitespaces), value}, nil
-		}
+		return concatenate(lastValue, lastConsumedWhitespaces, value), nil
 	}
 
 	return nil, nil
+}
+
+// concatenate appends the given value, with the whitespaces before it, to the last value or to its concatenation
+func concatenate(lastValue Value, whitespaces string, value Value) concatenation {
+	if lastConcatenation, ok := lastValue.(concatenation); ok {
+		return append(lastConcatenation, String(whitespaces), value)
+	}
+
+	return concatenation{lastValue, String(whitespaces), value}
 }
 
 func (p *parser) extractArray() (Array, error) {
@@ -1467,6 +1481,8 @@ func concatenationCategoryOf(value Value) concatenationCategory {
 		return concatenatesArrays
 	case *Substitution:
 		return concatenatesAnything
+	case *valueWithAlternative:
+		return concatenationCategoryOf(v.alternative) // the rest of the line is concatenated to the new value
 	case concatenation:
 		category := concatenatesAnything
 
