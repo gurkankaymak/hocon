@@ -1534,6 +1534,92 @@ func TestDuplicateKeysWithSubstitutions(t *testing.T) {
 	})
 }
 
+func TestSubstitutionPathsThroughUnresolvedValues(t *testing.T) {
+	// the fields are resolved in the random order of the map iteration, so the inputs are parsed repeatedly
+	parseRepeatedly := func(t *testing.T, input string, expected *Config) {
+		t.Helper()
+		for i := 0; i < 50; i++ {
+			got, err := ParseString(input)
+			assertNoError(t, err)
+			assertDeepEqual(t, got, expected)
+		}
+	}
+
+	t.Run("resolve a path through a substitution", func(t *testing.T) {
+		parseRepeatedly(t, "a = ${b}\nb = { c = 1 }\nx = ${a.c}", &Config{Object{
+			"a": Object{"c": Int(1)},
+			"b": Object{"c": Int(1)},
+			"x": Int(1),
+		}})
+	})
+
+	t.Run("resolve a path through a chain of substitutions", func(t *testing.T) {
+		parseRepeatedly(t, "a = ${b}\nb = ${c}\nc = { d = { e = 1 } }\nx = ${a.d.e}", &Config{Object{
+			"a": Object{"d": Object{"e": Int(1)}},
+			"b": Object{"d": Object{"e": Int(1)}},
+			"c": Object{"d": Object{"e": Int(1)}},
+			"x": Int(1),
+		}})
+	})
+
+	t.Run("resolve a path through a concatenation of a substitution and an object", func(t *testing.T) {
+		parseRepeatedly(t, "defaults = { timeout = 5 }\nservice = ${defaults} { port = 80 }\nclient.port = ${service.port}\nclient.timeout = ${service.timeout}", &Config{Object{
+			"defaults": Object{"timeout": Int(5)},
+			"service":  Object{"timeout": Int(5), "port": Int(80)},
+			"client":   Object{"timeout": Int(5), "port": Int(80)},
+		}})
+	})
+
+	t.Run("resolve a reference to an inherited field inside the object that inherits it", func(t *testing.T) {
+		parseRepeatedly(t, "base = { host = h, port = 1 }\nservice = ${base} { port = 2, url = ${service.host}\":\"${service.port} }", &Config{Object{
+			"base":    Object{"host": String("h"), "port": Int(1)},
+			"service": Object{"host": String("h"), "port": Int(2), "url": String("h:2")},
+		}})
+	})
+
+	t.Run("resolve a reference to an inherited field from a path expression of the object that inherits it", func(t *testing.T) {
+		parseRepeatedly(t, "base = { host = h }\nservice = ${base}\nservice.url = ${service.host}", &Config{Object{
+			"base":    Object{"host": String("h")},
+			"service": Object{"host": String("h"), "url": String("h")},
+		}})
+	})
+
+	t.Run("resolve a path through a field overridden with an unresolved optional substitution", func(t *testing.T) {
+		parseRepeatedly(t, "a = { c = 1 }\na = ${?nonExisting}\nx = ${a.c}", &Config{Object{"a": Object{"c": Int(1)}, "x": Int(1)}})
+	})
+
+	t.Run("omit an optional path that goes through an object overridden with a non-object value", func(t *testing.T) {
+		parseRepeatedly(t, "a = { c = 1 }\na = ${s}\ns = str\nx = ${?a.c}", &Config{Object{"a": String("str"), "s": String("str")}})
+	})
+
+	t.Run("resolve an optional path through a substitution inside an array", func(t *testing.T) {
+		parseRepeatedly(t, "arr = [${?b.c}]\nb = ${d}\nd = { c = 1 }\nx = ${arr}", &Config{Object{
+			"arr": Array{Int(1)},
+			"b":   Object{"c": Int(1)},
+			"d":   Object{"c": Int(1)},
+			"x":   Array{Int(1)},
+		}})
+	})
+
+	t.Run("return an error if a path goes through a required substitution that cannot be resolved", func(t *testing.T) {
+		for i := 0; i < 50; i++ {
+			got, err := ParseString("a = ${nonExisting}\nx = ${a.c}")
+			assertError(t, err, errors.New("could not resolve substitution: ${nonExisting} to a value"))
+			assertNil(t, got)
+		}
+	})
+
+	t.Run("return an error if the substitutions of a path refer to each other", func(t *testing.T) {
+		for i := 0; i < 50; i++ {
+			got, err := ParseString("a = ${b}\nb = ${a}\nx = ${a.c}")
+			if err == nil || !strings.HasPrefix(err.Error(), "detected substitution cycle: ") {
+				t.Fatalf("expected a substitution cycle error, got: %v", err)
+			}
+			assertNil(t, got)
+		}
+	})
+}
+
 func TestComments(t *testing.T) {
 	t.Run("parse the object if a comment contains the '//' characters", func(t *testing.T) {
 		got, err := ParseString("key: {\n    # //\n    name: {\n        name: value\n    }\n}")

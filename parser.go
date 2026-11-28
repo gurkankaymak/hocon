@@ -288,26 +288,33 @@ func isObjectValue(value Value) bool {
 }
 
 func processSubstitutionType(root Object, substitution *Substitution, visitedPaths map[string]bool) (Value, error) {
-	if _, ok := visitedPaths[substitution.path]; ok && !substitution.selfReferential {
-		return nil, errors.New("detected substitution cycle: " + substitution.String())
-	}
+	var foundValue Value
 
 	// a self-referential substitution without a previous value is not looked up in the configuration, as it would find itself
-	if foundValue := root.find(substitution.path); foundValue != nil && !substitution.selfReferential {
-		visitedPaths[substitution.path] = true
-
-		if err := processSubstitution(root, foundValue, visitedPaths, func(v Value) { foundValue = v }); err != nil {
+	if !substitution.selfReferential {
+		// marked before the lookup too, as it follows the values the path goes through
+		if err := visit(visitedPaths, substitution); err != nil {
 			return nil, err
+		}
+
+		var err error
+		foundValue, err = lookupPath(root, root, strings.Split(substitution.path, dotToken), visitedPaths)
+		if err == nil && foundValue != nil {
+			err = processSubstitution(root, foundValue, visitedPaths, func(v Value) { foundValue = v })
 		}
 
 		delete(visitedPaths, substitution.path)
 
-		if !isUndefined(foundValue) {
-			return foundValue, nil
+		if err != nil {
+			return nil, err
 		}
-		// the found value is itself an unresolved optional substitution, or a concatenation of only such
-		// substitutions, treat the path as undefined and fall through
 	}
+
+	if !isUndefined(foundValue) {
+		return foundValue, nil
+	}
+	// the path is not defined, or its value is itself an unresolved optional substitution or a concatenation
+	// of only such substitutions, fall back to the environment variable
 
 	if env, ok := os.LookupEnv(substitution.path); ok {
 		return String(env), nil
@@ -318,6 +325,167 @@ func processSubstitutionType(root Object, substitution *Substitution, visitedPat
 	}
 
 	return nil, nil
+}
+
+// visit marks the path of the given substitution as being resolved, it returns an error if it already is (a cycle)
+func visit(visitedPaths map[string]bool, substitution *Substitution) error {
+	if _, ok := visitedPaths[substitution.path]; ok {
+		return errors.New("detected substitution cycle: " + substitution.String())
+	}
+
+	visitedPaths[substitution.path] = true
+
+	return nil
+}
+
+// lookupPath returns the (not yet resolved) value at the given keys inside the given value, following the values on
+// the way as they would be resolved, but without resolving any of them, so a path can also refer to a sibling value
+// that is defined through the same substitution, e.g. ${service.host} inside "service = ${base} { url = ${service.host} }":
+//   - a substitution is followed to the value it refers to, a missing required one is an error
+//   - a value with alternative is looked into as it resolves: the alternative if it is defined, merged into the
+//     original value if it is an object
+//   - the object parts of a concatenation are searched as they are merged after the resolution
+//
+// when more than one value is found at the keys, the later values override (or merge into) the earlier ones
+func lookupPath(root Object, value Value, keys []string, visitedPaths map[string]bool) (Value, error) {
+	if len(keys) == 0 || value == nil {
+		return value, nil
+	}
+
+	switch v := value.(type) {
+	case Object:
+		return lookupPath(root, v[keys[0]], keys[1:], visitedPaths)
+	case *Substitution:
+		if err := visit(visitedPaths, v); err != nil {
+			return nil, err
+		}
+		defer delete(visitedPaths, v.path)
+
+		target, kind, err := substitutionTarget(root, v, visitedPaths)
+		if err != nil || kind != objectValue {
+			return nil, err
+		}
+
+		return lookupPath(root, target, keys, visitedPaths)
+	case *valueWithAlternative:
+		kind, err := kindOf(root, v.alternative, visitedPaths)
+		if err != nil {
+			return nil, err
+		}
+
+		switch kind {
+		case undefinedValue:
+			return lookupPath(root, v.value, keys, visitedPaths)
+		case objectValue:
+			return lookupPath(root, concatenation{v.value, v.alternative}, keys, visitedPaths)
+		default:
+			return nil, nil // the alternative overrides the original value with a value that has no keys
+		}
+	case concatenation:
+		var found Value
+
+		for _, element := range v {
+			elementValue, err := lookupPath(root, element, keys, visitedPaths)
+			if err != nil {
+				return nil, err
+			}
+
+			if elementValue == nil {
+				continue
+			}
+
+			if found == nil {
+				found = elementValue
+			} else {
+				found = &valueWithAlternative{value: found, alternative: elementValue}
+			}
+		}
+
+		return found, nil
+	default:
+		return nil, nil // a value other than an object has no keys
+	}
+}
+
+// valueKind is what a value resolves to, as far as looking into it is concerned
+type valueKind int
+
+const (
+	undefinedValue valueKind = iota // an unresolved optional substitution, or a concatenation of only such values
+	objectValue                     // an object, or a concatenation that is merged into one
+	otherValue
+)
+
+// kindOf returns what the given value resolves to, following its substitutions without resolving it
+func kindOf(root Object, value Value, visitedPaths map[string]bool) (valueKind, error) {
+	switch v := value.(type) {
+	case nil:
+		return undefinedValue, nil
+	case Object:
+		return objectValue, nil
+	case *Substitution:
+		if err := visit(visitedPaths, v); err != nil {
+			return undefinedValue, err
+		}
+		defer delete(visitedPaths, v.path)
+
+		_, kind, err := substitutionTarget(root, v, visitedPaths)
+
+		return kind, err
+	case *valueWithAlternative:
+		kind, err := kindOf(root, v.alternative, visitedPaths)
+		if err != nil || kind != undefinedValue {
+			return kind, err
+		}
+
+		return kindOf(root, v.value, visitedPaths)
+	case concatenation:
+		kind := undefinedValue
+
+		for _, element := range v {
+			if element == String("") { // empty strings do not contribute to a concatenation
+				continue
+			}
+
+			elementKind, err := kindOf(root, element, visitedPaths)
+			if err != nil || elementKind == objectValue {
+				return elementKind, err
+			}
+
+			if elementKind == otherValue {
+				kind = otherValue
+			}
+		}
+
+		return kind, nil
+	default:
+		return otherValue, nil
+	}
+}
+
+// substitutionTarget returns the value the given substitution refers to and what that resolves to: the value in the
+// configuration if it is defined there, otherwise the environment variable, and a missing required substitution is an
+// error. The caller marks the substitution path as visited.
+func substitutionTarget(root Object, substitution *Substitution, visitedPaths map[string]bool) (Value, valueKind, error) {
+	target, err := lookupPath(root, root, strings.Split(substitution.path, dotToken), visitedPaths)
+	if err != nil {
+		return nil, undefinedValue, err
+	}
+
+	kind, err := kindOf(root, target, visitedPaths)
+	if err != nil || kind != undefinedValue {
+		return target, kind, err
+	}
+
+	if env, ok := os.LookupEnv(substitution.path); ok {
+		return String(env), otherValue, nil
+	}
+
+	if !substitution.optional {
+		return nil, undefinedValue, errors.New("could not resolve substitution: " + substitution.String() + " to a value")
+	}
+
+	return nil, undefinedValue, nil
 }
 
 // isUndefined reports whether normalize removes the given resolved value: an unresolved optional
