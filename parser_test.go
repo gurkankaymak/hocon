@@ -522,37 +522,37 @@ func TestExtractObject(t *testing.T) {
 		assertDeepEqual(t, got, expected)
 	})
 
-	t.Run("return object containing a concatenation if the current value (after colon separator) is substitution and there is an existing substitution with the same key", func(t *testing.T) {
+	t.Run("return object containing a valueWithAlternative if the current value (after colon separator) is substitution and there is an existing substitution with the same key", func(t *testing.T) {
 		parser := newParser(strings.NewReader("{a:1,b:2,c:${a},c:${b}}"))
 		parser.advance()
 		expected := Object{
 			"a": Int(1),
 			"b": Int(2),
-			"c": concatenation{&Substitution{path: "a", optional: false}, &Substitution{path: "b", optional: false}},
+			"c": &valueWithAlternative{value: &Substitution{path: "a", optional: false}, alternative: &Substitution{path: "b", optional: false}},
 		}
 		got, err := parser.extractObject()
 		assertNoError(t, err)
 		assertDeepEqual(t, got, expected)
 	})
 
-	t.Run("return object containing a concatenation if the current value (after colon separator) is substitution and there is an existing object with the same key", func(t *testing.T) {
+	t.Run("return object containing a valueWithAlternative if the current value (after colon separator) is substitution and there is an existing object with the same key", func(t *testing.T) {
 		parser := newParser(strings.NewReader("{b:2,c:{a:1},c:${b}}"))
 		parser.advance()
 		expected := Object{
 			"b": Int(2),
-			"c": concatenation{Object{"a": Int(1)}, &Substitution{path: "b", optional: false}},
+			"c": &valueWithAlternative{value: Object{"a": Int(1)}, alternative: &Substitution{path: "b", optional: false}},
 		}
 		got, err := parser.extractObject()
 		assertNoError(t, err)
 		assertDeepEqual(t, got, expected)
 	})
 
-	t.Run("return object containing a concatenation if the current value (after colon separator) is substitution and there is an existing object with the same key", func(t *testing.T) {
+	t.Run("return object containing a valueWithAlternative if the current value (after colon separator) is object and there is an existing substitution with the same key", func(t *testing.T) {
 		parser := newParser(strings.NewReader("{a:1,c:${a},c:{b:2}}"))
 		parser.advance()
 		expected := Object{
 			"a": Int(1),
-			"c": concatenation{&Substitution{path: "a", optional: false}, Object{"b": Int(2)}},
+			"c": &valueWithAlternative{value: &Substitution{path: "a", optional: false}, alternative: Object{"b": Int(2)}},
 		}
 		got, err := parser.extractObject()
 		assertNoError(t, err)
@@ -1339,6 +1339,72 @@ func TestSelfReferentialSubstitutions(t *testing.T) {
 		got, err := ParseString("c = ${c}")
 		assertError(t, err, errors.New("could not resolve substitution: ${c} to a value"))
 		assertNil(t, got)
+	})
+}
+
+func TestDuplicateKeysWithSubstitutions(t *testing.T) {
+	t.Run("override the earlier substitution with the later one", func(t *testing.T) {
+		got, err := ParseString("a = 1\nb = 2\nc = ${a}\nc = ${b}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": Int(1), "b": Int(2), "c": Int(2)}})
+	})
+
+	t.Run("override the earlier optional substitution with the later one if both are resolved", func(t *testing.T) {
+		t.Setenv("TEST_ENV_A", "one")
+		t.Setenv("TEST_ENV_B", "two")
+		got, err := ParseString("h = ${?TEST_ENV_A}\nh = ${?TEST_ENV_B}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"h": String("two")}})
+	})
+
+	t.Run("keep the earlier substitution if the later optional substitution is unresolved", func(t *testing.T) {
+		got, err := ParseString("a = 1\nc = ${a}\nc = ${?nonExisting}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": Int(1), "c": Int(1)}})
+	})
+
+	t.Run("merge the objects that the substitutions resolve to", func(t *testing.T) {
+		got, err := ParseString("x = { a = 1 }\ny = { b = 2 }\nc = ${x}\nc = ${y}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"x": Object{"a": Int(1)},
+			"y": Object{"b": Int(2)},
+			"c": Object{"a": Int(1), "b": Int(2)},
+		}})
+	})
+
+	t.Run("override an object with a later substitution that resolves to a non-object value", func(t *testing.T) {
+		got, err := ParseString("a = { c = 1 }\na = ${?p}\np = str")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": String("str"), "p": String("str")}})
+	})
+
+	t.Run("merge a later substitution that resolves to an object into the earlier object", func(t *testing.T) {
+		got, err := ParseString("a = { c = 1 }\na = ${p}\np = { d = 2 }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": Object{"c": Int(1), "d": Int(2)}, "p": Object{"d": Int(2)}}})
+	})
+
+	t.Run("override an earlier substitution that resolves to a non-object value with a later object", func(t *testing.T) {
+		got, err := ParseString("s = str\na = ${s}\na = { d = 1 }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"s": String("str"), "a": Object{"d": Int(1)}}})
+	})
+
+	t.Run("merge a later object into an earlier substitution that resolves to an object", func(t *testing.T) {
+		got, err := ParseString("o = { c = 1 }\nx = 5\na = ${o}\na = { d = ${x} }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"o": Object{"c": Int(1)},
+			"x": Int(5),
+			"a": Object{"c": Int(1), "d": Int(5)},
+		}})
+	})
+
+	t.Run("merge a later substitution that resolves to an object into the earlier object after an unresolved optional override", func(t *testing.T) {
+		got, err := ParseString("a = { y = 1 }\na = ${?nonExisting}\na = ${z}\nz = { w = 1 }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": Object{"y": Int(1), "w": Int(1)}, "z": Object{"w": Int(1)}}})
 	})
 }
 

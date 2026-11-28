@@ -228,26 +228,62 @@ func processSubstitution(root Object, value Value, visitedPaths map[string]bool,
 		resolveFunc(processed)
 		return nil
 	} else if valueType == valueWithAlternativeType {
-		withAlternative := value.(*valueWithAlternative)
-		if withAlternative.alternative != nil {
-			processed, err := processSubstitutionType(root, withAlternative.alternative, visitedPaths)
-			if err != nil {
-				return err
-			}
-			if processed != nil {
-				resolveFunc(processed)
-				return nil
-			}
-		}
-		// the alternative could not be resolved, fall back to the original value,
-		// which may itself be or contain a substitution
-		resolveFunc(withAlternative.value)
-		return processSubstitution(root, withAlternative.value, visitedPaths, resolveFunc)
+		return processValueWithAlternative(root, value.(*valueWithAlternative), visitedPaths, resolveFunc)
 	} else if valueType == ObjectType || valueType == ArrayType || valueType == ConcatenationType {
 		return resolveAcyclicSubstitutions(root, visitedPaths, value)
 	}
 
 	return nil
+}
+
+// processValueWithAlternative resolves the alternative first: if it is an unresolved optional substitution
+// the original value is resolved instead, if it resolves to an object it is merged into the original value
+// when that resolves to an object too, otherwise it overrides the original value, which is not resolved
+func processValueWithAlternative(root Object, withAlternative *valueWithAlternative, visitedPaths map[string]bool, resolveFunc func(value Value)) error {
+	alternative := withAlternative.alternative
+	if err := processSubstitution(root, alternative, visitedPaths, func(v Value) { alternative = v }); err != nil {
+		return err
+	}
+
+	if alternative == nil {
+		// fall back to the original value, which may itself be or contain a substitution
+		resolveFunc(withAlternative.value)
+		return processSubstitution(root, withAlternative.value, visitedPaths, resolveFunc)
+	}
+
+	if !isObjectValue(alternative) {
+		resolveFunc(alternative)
+		return nil
+	}
+
+	value := withAlternative.value
+	if err := processSubstitution(root, value, visitedPaths, func(v Value) { value = v }); err != nil {
+		return err
+	}
+
+	if isObjectValue(value) {
+		resolveFunc(concatenation{value, alternative}) // normalize merges the objects
+	} else {
+		resolveFunc(alternative)
+	}
+
+	return nil
+}
+
+// isObjectValue reports whether the given resolved value is an object, or a concatenation
+func isObjectValue(value Value) bool {
+	switch v := value.(type) {
+	case Object:
+		return true
+	case concatenation:
+		for _, element := range v {
+			if isObjectValue(element) {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 func processSubstitutionType(root Object, substitution *Substitution, visitedPaths map[string]bool) (Value, error) {
@@ -615,14 +651,10 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 				if existingValue.Type() == ObjectType && value.Type() == ObjectType {
 					mergeObjects(existingValue.(Object), value.(Object))
 					value = existingValue
-				} else if (existingValue.Type() == SubstitutionType && value.Type() == SubstitutionType) ||
-					(existingValue.Type() == ObjectType && value.Type() == SubstitutionType) ||
-					(existingValue.Type() == SubstitutionType && value.Type() == ObjectType) {
-					value = concatenation{existingValue, value}
-				} else if existingValue.Type() == valueWithAlternativeType && value.Type() == SubstitutionType {
-					value = &valueWithAlternative{value: existingValue, alternative: value.(*Substitution)}
-				} else if value.Type() == SubstitutionType {
-					value = &valueWithAlternative{value: existingValue, alternative: value.(*Substitution)}
+				} else if value.Type() == SubstitutionType || (existingValue.Type() == SubstitutionType && value.Type() == ObjectType) {
+					// whether the later value overrides the existing one, merges into it or falls back to it
+					// depends on what the substitutions resolve to
+					value = &valueWithAlternative{value: existingValue, alternative: value}
 				}
 			}
 

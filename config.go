@@ -515,10 +515,13 @@ func rawString(value Value) string {
 	return value.String()
 }
 
-// valueWithAlternative represents a value with Substitution which might override the original value
+// valueWithAlternative represents a key that is defined again with a substitution, or with an object
+// after a substitution, so which of the values wins is only known once the substitutions are resolved:
+// an unresolved optional alternative keeps the original value, an alternative that resolves to an object
+// is merged into the original value if that resolves to an object too, any other alternative overrides it
 type valueWithAlternative struct {
 	value       Value
-	alternative *Substitution
+	alternative Value
 }
 
 func (s *valueWithAlternative) Type() Type { return valueWithAlternativeType }
@@ -625,7 +628,7 @@ func copyValue(value Value) Value {
 
 		return result
 	case *valueWithAlternative:
-		return &valueWithAlternative{value: copyValue(v.value), alternative: v.alternative}
+		return &valueWithAlternative{value: copyValue(v.value), alternative: copyValue(v.alternative)}
 	default:
 		return value
 	}
