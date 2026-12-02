@@ -396,7 +396,9 @@ func mergeConcatenatedObjects(concat concatenation) (Value, error) {
 			return nil, invalidConcatenationError()
 		}
 
-		mergeObjects(merged, object)
+		// merge a copy of each part, so that merged owns its nested maps and
+		// the objects referenced by the substitutions are not modified
+		mergeObjects(merged, object.copy())
 	}
 
 	return merged, nil
