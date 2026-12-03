@@ -1,6 +1,7 @@
 package hocon
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -471,17 +472,35 @@ type String string
 // Type String
 func (s String) Type() Type { return StringType }
 
+var needsQuotingRegex = regexp.MustCompile("[ !\\\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~]+")
+
 func (s String) String() string {
-	str := strings.Trim(string(s), `"`)
+	str := string(s)
 	if str == "" {
 		return `""`
 	}
-	compile := regexp.MustCompile("[ !\\\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~]+")
 
-	if compile.MatchString(str) {
-		return fmt.Sprintf(`"%s"`, str)
+	// A '"' or '\' always requires quoting and escaping, even when no other
+	// character in needsQuotingRegex is present (the regex does not list '\').
+	if needsQuotingRegex.MatchString(str) || strings.ContainsAny(str, "\"\\") {
+		return quoteString(str)
 	}
 	return str
+}
+
+// quoteString renders str as a quoted hocon string, escaping the characters
+// (e.g. '"' and '\') that would otherwise make the result invalid, so that the
+// rendered value can be parsed back into the same string. The parser unquotes
+// strings with encoding/json, so the quoting here uses the same (JSON) rules.
+func quoteString(str string) string {
+	var builder strings.Builder
+	encoder := json.NewEncoder(&builder)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(str); err != nil {
+		return fmt.Sprintf(`"%s"`, str)
+	}
+	// json.Encoder.Encode appends a trailing newline, drop it.
+	return strings.TrimSuffix(builder.String(), "\n")
 }
 
 func (s String) isConcatenable() bool { return true }

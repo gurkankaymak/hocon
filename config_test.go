@@ -864,13 +864,29 @@ func TestObject_String(t *testing.T) {
 
 	t.Run("return the string of an object that contains a single element with the forbidden characters", func(t *testing.T) {
 		got := Object{"a": String("!@#$%^&*()_+{}[];:',./<>?\"\\")}.String()
-		assertEquals(t, got, "{a:\"!@#$%^&*()_+{}[];:',./<>?\"\\\"}")
+		assertEquals(t, got, "{a:\"!@#$%^&*()_+{}[];:',./<>?\\\"\\\\\"}")
 	})
 
 	t.Run("return the string of an object that contains multiple elements with the forbidden characters", func(t *testing.T) {
 		got := Object{"a": String("!@#$%^&*()_+{}[];:',./<>?\"\\"), "b": Int(2)}.String()
-		if got != "{a:\"!@#$%^&*()_+{}[];:',./<>?\"\\\", b:2}" && got != "{b:2, a:\"!@#$%^&*()_+{}[];:',./<>?\"\\\"}" {
-			fail(t, got, "{a:\"!@#$%^&*()_+{}[];:',./<>?\"\\\", b:2}")
+		if got != "{a:\"!@#$%^&*()_+{}[];:',./<>?\\\"\\\\\", b:2}" && got != "{b:2, a:\"!@#$%^&*()_+{}[];:',./<>?\\\"\\\\\"}" {
+			fail(t, got, "{a:\"!@#$%^&*()_+{}[];:',./<>?\\\"\\\\\", b:2}")
+		}
+	})
+
+	t.Run("render a string value with quotes and backslashes so it parses back to the same value", func(t *testing.T) {
+		for _, raw := range []string{`"quoted"`, `"`, `""`, `a"b`, `C:\path`, `back\slash`} {
+			rendered := Object{"a": String(raw)}.String()
+
+			reparsed, err := ParseString(rendered)
+			if err != nil {
+				fail(t, rendered, "a valid hocon string that parses without error")
+				continue
+			}
+
+			if got := reparsed.GetString("a"); got != raw {
+				fail(t, got, raw)
+			}
 		}
 	})
 }
@@ -898,12 +914,12 @@ func TestArray_String(t *testing.T) {
 
 	t.Run("return the string of an array that contains a single elements with the ':' character", func(t *testing.T) {
 		got := Array{String("!@#$%^&*()_+{}[];:',./<>?\"\\")}.String()
-		assertEquals(t, got, "[\"!@#$%^&*()_+{}[];:',./<>?\"\\\"]")
+		assertEquals(t, got, "[\"!@#$%^&*()_+{}[];:',./<>?\\\"\\\\\"]")
 	})
 
 	t.Run("return the string of an array that contains multiple elements with the ':' character", func(t *testing.T) {
 		got := Array{String("!@#$%^&*()_+"), String("{}[]|;':\",./<>?\\")}.String()
-		assertEquals(t, got, "[\"!@#$%^&*()_+\",\"{}[]|;':\",./<>?\\\"]")
+		assertEquals(t, got, "[\"!@#$%^&*()_+\",\"{}[]|;':\\\",./<>?\\\\\"]")
 	})
 }
 
