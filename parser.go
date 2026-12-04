@@ -39,6 +39,9 @@ type parser struct {
 	lastConsumedWhitespaces string // used in concatenation not to lose whitespaces between values
 	filepath                string
 	rootDir                 string // directory of the top-level parsed file, the classpath() includes are resolved against it
+	root                    Object // the top-level object, the earlier values of the fields are looked up in it for self-references
+	objectPath              string // path of the object being parsed, empty for the top-level object
+	unaddressable           int    // > 0 while parsing values a substitution cannot refer to: array elements and keys containing a period
 }
 
 func newParser(src io.Reader) *parser {
@@ -247,11 +250,12 @@ func processSubstitution(root Object, value Value, visitedPaths map[string]bool,
 }
 
 func processSubstitutionType(root Object, substitution *Substitution, visitedPaths map[string]bool) (Value, error) {
-	if _, ok := visitedPaths[substitution.path]; ok {
+	if _, ok := visitedPaths[substitution.path]; ok && !substitution.selfReferential {
 		return nil, errors.New("detected substitution cycle: " + substitution.String())
 	}
 
-	if foundValue := root.find(substitution.path); foundValue != nil {
+	// a self-referential substitution without a previous value is not looked up in the configuration, as it would find itself
+	if foundValue := root.find(substitution.path); foundValue != nil && !substitution.selfReferential {
 		visitedPaths[substitution.path] = true
 
 		if err := processSubstitution(root, foundValue, visitedPaths, func(v Value) { foundValue = v }); err != nil {
@@ -449,6 +453,9 @@ func flattenStrings(concat concatenation) Value {
 
 func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 	object := Object{}
+	if p.root == nil && p.unaddressable == 0 {
+		p.root = object
+	}
 	parenthesisBalanced := true
 
 	if p.scanner.TokenText() == objectStartToken {
@@ -552,7 +559,9 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 
 			lastRow = p.scanner.Line
 
+			restore := p.enterField(key)
 			extractedObject, err := p.extractObject(true)
+			restore()
 			if err != nil {
 				return nil, err
 			}
@@ -567,18 +576,39 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 			object[key] = extractedObject
 		}
 
+		lookBack := func(value Value) Value { return value }
+
 		switch text {
 		case equalsToken, colonToken:
 			p.advance()
 			p.consumeComments() // the value starts after the comments, its concatenation is checked on that line
 			lastRow = p.scanner.Line
 
+			fieldPath, addressable := p.fieldPath(key)
+			restore := p.enterField(key)
 			value, err := p.extractValue()
+			restore()
 			if err != nil {
 				return nil, err
 			}
 
-			if existingValue, ok := object[key]; ok {
+			keepPrevious := false
+			if addressable {
+				previous := object[key]
+				if previous == nil {
+					previous = p.root.find(fieldPath) // the field was set in an earlier block of an enclosing object
+				}
+
+				lookBack = func(value Value) Value { return lookBackSelfReferences(value, fieldPath, previous) }
+				if substitution, ok := value.(*Substitution); ok && substitution.path == fieldPath && previous != nil {
+					// "a = ${a}" or "a = ${?a}" keeps the previous value, which is not merged or concatenated with itself
+					value, keepPrevious = previous, true
+				} else {
+					value = lookBack(value)
+				}
+			}
+
+			if existingValue, ok := object[key]; ok && !keepPrevious {
 				if existingValue.Type() == ObjectType && value.Type() == ObjectType {
 					mergeObjects(existingValue.(Object), value.(Object))
 					value = existingValue
@@ -621,6 +651,9 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 			if !concatenated {
 				break
 			}
+
+			parts := object[key].(concatenation)
+			parts[len(parts)-1] = lookBack(parts[len(parts)-1])
 		}
 
 		if parenthesisBalanced && len(isSubObject) > 0 && isSubObject[0] {
@@ -829,11 +862,58 @@ func (p *parser) parseIncludedFile(includePath string) (includedObject Object, e
 	return includeParser.extractObject()
 }
 
+// fieldPath returns the path that substitutions use to refer to the field with the given key of the object being parsed,
+// ok is false if they cannot refer to it: the field is in an array element or a key containing a period is on its path
+func (p *parser) fieldPath(key string) (path string, ok bool) {
+	if p.unaddressable > 0 || p.root == nil || strings.Contains(key, dotToken) {
+		return "", false
+	}
+
+	if p.objectPath == "" {
+		return key, true
+	}
+
+	return p.objectPath + dotToken + key, true
+}
+
+// enterField sets the path of the object being parsed to the path of the field with the given key while its value is
+// parsed, the returned function restores it
+func (p *parser) enterField(key string) (restore func()) {
+	objectPath, unaddressable := p.objectPath, p.unaddressable
+
+	if path, ok := p.fieldPath(key); ok {
+		p.objectPath = path
+	} else {
+		p.unaddressable++
+	}
+
+	return func() { p.objectPath, p.unaddressable = objectPath, unaddressable }
+}
+
+// lookBackSelfReferences replaces a self-referential substitution in the value of the field with the given path, like
+// ${?a} in "a = ${?a} [3]", with the previous value of the field as the hocon spec requires. Without a previous value it
+// is marked to skip the configuration, so it resolves to an environment variable or to undefined. Each part of a
+// concatenation is passed on its own, as the parts are concatenated after they are extracted
+func lookBackSelfReferences(value Value, path string, previous Value) Value {
+	v, ok := value.(*Substitution)
+	if !ok || v.path != path {
+		return value
+	}
+
+	if previous != nil {
+		return previous
+	}
+
+	return &Substitution{path: v.path, optional: v.optional, selfReferential: true}
+}
+
 func (p *parser) checkAndConcatenate(object Object, key string) (bool, error) {
 	if lastValue, ok := object[key]; ok && p.canConcatenate(lastValue, p.scanner.TokenText(), p.scanner.Peek()) {
 		lastConsumedWhitespaces := p.lastConsumedWhitespaces
 
+		restore := p.enterField(key)
 		value, err := p.extractValue()
+		restore()
 		if err != nil {
 			return false, err
 		}
@@ -873,6 +953,9 @@ func (p *parser) extractArray() (Array, error) {
 	if firstToken := p.scanner.TokenText(); firstToken != arrayStartToken {
 		return nil, invalidArrayError(fmt.Sprintf("%q is not an array start token", firstToken), p.scanner.Line, p.scanner.Column)
 	}
+
+	p.unaddressable++
+	defer func() { p.unaddressable-- }()
 
 	p.advance()
 	p.consumeComments()

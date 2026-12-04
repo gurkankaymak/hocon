@@ -685,8 +685,9 @@ func (b Boolean) isConcatenable() bool { return true }
 
 // Substitution refers to another value in the configuration tree
 type Substitution struct {
-	path     string
-	optional bool
+	path            string
+	optional        bool
+	selfReferential bool // refers to the field it is the value of, which had no previous value, e.g. "a = ${?a}"
 }
 
 // Type Substitution
