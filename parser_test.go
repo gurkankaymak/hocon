@@ -1267,6 +1267,18 @@ func TestSelfReferentialSubstitutions(t *testing.T) {
 		}})
 	})
 
+	t.Run("concatenate the previous value of a field after the new one", func(t *testing.T) {
+		got, err := ParseString("s = x\ns = y ${s}\np = [a]\np = [b] ${?p}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"s": String("y x"), "p": Array{String("b"), String("a")}}})
+	})
+
+	t.Run("not look back for a field that substitutions cannot refer to", func(t *testing.T) {
+		got, err := ParseString("\"a.b\" = x y\nl = [{c = x y}]")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a.b": String("x y"), "l": Array{Object{"c": String("x y")}}}})
+	})
+
 	t.Run("look back to the previous value of a field set in another object block", func(t *testing.T) {
 		got, err := ParseString("a.b = 1\na { b = ${a.b} }\nfoo { c = 2, c = ${?foo.c} }")
 		assertNoError(t, err)

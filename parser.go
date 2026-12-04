@@ -890,28 +890,21 @@ func (p *parser) enterField(key string) (restore func()) {
 	return func() { p.objectPath, p.unaddressable = objectPath, unaddressable }
 }
 
-// lookBackSelfReferences replaces the self-referential substitutions in the value of the field with the given path,
-// like ${?a} in "a = ${?a} [3]", with the previous value of the field as the hocon spec requires. Without a previous
-// value they are marked to skip the configuration, so they resolve to an environment variable or to undefined
+// lookBackSelfReferences replaces a self-referential substitution in the value of the field with the given path, like
+// ${?a} in "a = ${?a} [3]", with the previous value of the field as the hocon spec requires. Without a previous value it
+// is marked to skip the configuration, so it resolves to an environment variable or to undefined. Each part of a
+// concatenation is passed on its own, as the parts are concatenated after they are extracted
 func lookBackSelfReferences(value Value, path string, previous Value) Value {
-	switch v := value.(type) {
-	case *Substitution:
-		if v.path != path {
-			return v
-		}
-
-		if previous != nil {
-			return previous
-		}
-
-		return &Substitution{path: v.path, optional: v.optional, selfReferential: true}
-	case concatenation:
-		for i, element := range v {
-			v[i] = lookBackSelfReferences(element, path, previous)
-		}
+	v, ok := value.(*Substitution)
+	if !ok || v.path != path {
+		return value
 	}
 
-	return value
+	if previous != nil {
+		return previous
+	}
+
+	return &Substitution{path: v.path, optional: v.optional, selfReferential: true}
 }
 
 func (p *parser) checkAndConcatenate(object Object, key string) (bool, error) {
