@@ -806,14 +806,14 @@ func TestMergeObjects(t *testing.T) {
 
 func TestResolveSubstitutions(t *testing.T) {
 	t.Run("resolve valid substitution at the root level", func(t *testing.T) {
-		object := Object{"a": Int(5), "b": &Substitution{"a", false}}
+		object := Object{"a": Int(5), "b": &Substitution{path: "a", optional: false}}
 		err := resolveSubstitutions(object)
 		assertNoError(t, err)
 	})
 
 	t.Run("resolve to the environment variable if substitution path does not exist and an environment variable is set with the substitution path", func(t *testing.T) {
 		testEnv := "TEST_ENV"
-		substitution := &Substitution{testEnv, false}
+		substitution := &Substitution{path: testEnv, optional: false}
 		object := Object{"a": Int(5), "b": substitution}
 		err := os.Setenv(testEnv, "test")
 		assertNoError(t, err)
@@ -907,7 +907,7 @@ func TestResolveSubstitutions(t *testing.T) {
 	})
 
 	t.Run("return an error for non-existing substitution path", func(t *testing.T) {
-		substitution := &Substitution{"c", false}
+		substitution := &Substitution{path: "c", optional: false}
 		object := Object{"a": Int(5), "b": substitution}
 		err := resolveSubstitutions(object)
 		expectedError := errors.New("could not resolve substitution: " + substitution.String() + " to a value")
@@ -915,28 +915,28 @@ func TestResolveSubstitutions(t *testing.T) {
 	})
 
 	t.Run("remove the field if the optional substitution path does not exist", func(t *testing.T) {
-		object := Object{"a": Int(5), "b": &Substitution{"c", true}}
+		object := Object{"a": Int(5), "b": &Substitution{path: "c", optional: true}}
 		err := resolveSubstitutions(object)
 		assertNoError(t, err)
 		assertDeepEqual(t, object, Object{"a": Int(5)})
 	})
 
 	t.Run("resolve valid substitution at the non-root level", func(t *testing.T) {
-		subObject := Object{"c": &Substitution{"a", false}}
+		subObject := Object{"c": &Substitution{path: "a", optional: false}}
 		object := Object{"a": Int(5), "b": subObject}
 		err := resolveSubstitutions(object, subObject)
 		assertNoError(t, err)
 	})
 
 	t.Run("return invalid concatenation error if the concatenation contains an object and a different type", func(t *testing.T) {
-		substitution := &Substitution{"a", false}
+		substitution := &Substitution{path: "a", optional: false}
 		object := Object{"a": Int(5), "b": concatenation{Object{"aa": Int(1)}, substitution}}
 		err := resolveSubstitutions(object)
 		assertError(t, err, invalidConcatenationError())
 	})
 
 	t.Run("resolve the substitution in concatenation and merge the objects if the concatenation's every element is object", func(t *testing.T) {
-		substitution := &Substitution{"a", false}
+		substitution := &Substitution{path: "a", optional: false}
 		object := Object{"bb": Int(1)}
 		root := Object{"a": Object{"aa": Int(5)}, "b": concatenation{object, substitution}}
 		expected := Object{"aa": Int(5), "bb": Int(1)}
@@ -947,14 +947,14 @@ func TestResolveSubstitutions(t *testing.T) {
 	})
 
 	t.Run("resolve valid substitution inside an array", func(t *testing.T) {
-		subArray := Array{&Substitution{"a", false}}
+		subArray := Array{&Substitution{path: "a", optional: false}}
 		object := Object{"a": Int(5), "b": subArray}
 		err := resolveSubstitutions(object, subArray)
 		assertNoError(t, err)
 	})
 
 	t.Run("return error for non-existing substitution path inside an array", func(t *testing.T) {
-		substitution := &Substitution{"c", false}
+		substitution := &Substitution{path: "c", optional: false}
 		subArray := Array{substitution}
 		object := Object{"a": Int(5), "b": subArray}
 		err := resolveSubstitutions(object, subArray)
@@ -963,21 +963,21 @@ func TestResolveSubstitutions(t *testing.T) {
 	})
 
 	t.Run("ignore the optional substitution inside an array if it's path does not exist", func(t *testing.T) {
-		subArray := Array{&Substitution{"a", true}}
+		subArray := Array{&Substitution{path: "a", optional: true}}
 		object := Object{"a": Int(5), "b": subArray}
 		err := resolveSubstitutions(object, subArray)
 		assertNoError(t, err)
 	})
 
 	t.Run("resolve valid substitution inside a concatenation", func(t *testing.T) {
-		concatenation := concatenation{&Substitution{"a", false}}
+		concatenation := concatenation{&Substitution{path: "a", optional: false}}
 		object := Object{"a": Int(5), "b": concatenation}
 		err := resolveSubstitutions(object, concatenation)
 		assertNoError(t, err)
 	})
 
 	t.Run("return error for non-existing substitution path inside an concatenation", func(t *testing.T) {
-		substitution := &Substitution{"c", false}
+		substitution := &Substitution{path: "c", optional: false}
 		concatenation := concatenation{substitution}
 		object := Object{"a": Int(5), "b": concatenation}
 		err := resolveSubstitutions(object, concatenation)
@@ -986,7 +986,7 @@ func TestResolveSubstitutions(t *testing.T) {
 	})
 
 	t.Run("ignore the optional substitution inside an concatenation if it's path does not exist", func(t *testing.T) {
-		concatenation := concatenation{&Substitution{"a", true}}
+		concatenation := concatenation{&Substitution{path: "a", optional: true}}
 		object := Object{"a": Int(5), "b": concatenation}
 		err := resolveSubstitutions(object, concatenation)
 		assertNoError(t, err)
@@ -1241,6 +1241,61 @@ func TestOmitUnresolvedOptionalSubstitutions(t *testing.T) {
 			"x":     Object{"z": Int(1)},
 			"outer": Object{"a": Object{"z": Int(1), "y": Int(2)}},
 		}})
+	})
+}
+
+func TestSelfReferentialSubstitutions(t *testing.T) {
+	t.Run("keep the previous value of a field for an optional self-reference", func(t *testing.T) {
+		got, err := ParseString("c = 5\nc = ${?c}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"c": Int(5)}})
+	})
+
+	t.Run("keep the previous value of a field for a required self-reference", func(t *testing.T) {
+		got, err := ParseString("c = 5\nc = ${c}\nc = ${c}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"c": Int(5)}})
+	})
+
+	t.Run("concatenate the previous value of a field with the new one", func(t *testing.T) {
+		got, err := ParseString("p = [a]\np = ${p} [b]\ns = x\ns = ${?s}y\no = {a = 1}\no = ${o} {b = 2}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"p": Array{String("a"), String("b")},
+			"s": String("xy"),
+			"o": Object{"a": Int(1), "b": Int(2)},
+		}})
+	})
+
+	t.Run("look back to the previous value of a field set in another object block", func(t *testing.T) {
+		got, err := ParseString("a.b = 1\na { b = ${a.b} }\nfoo { c = 2, c = ${?foo.c} }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": Object{"b": Int(1)}, "foo": Object{"c": Int(2)}}})
+	})
+
+	t.Run("resolve other references to a self-referential field", func(t *testing.T) {
+		got, err := ParseString("c = 5\nd = ${c}\nc = ${c}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"c": Int(5), "d": Int(5)}})
+	})
+
+	t.Run("omit an optional self-reference without a previous value", func(t *testing.T) {
+		got, err := ParseString("c : ${?c}\np = ${?p} [b]")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"p": Array{String("b")}}})
+	})
+
+	t.Run("resolve a self-reference without a previous value to the environment variable", func(t *testing.T) {
+		t.Setenv("TEST_SELF_REFERENCE", "env")
+		got, err := ParseString("TEST_SELF_REFERENCE = ${TEST_SELF_REFERENCE}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"TEST_SELF_REFERENCE": String("env")}})
+	})
+
+	t.Run("return an error for a required self-reference without a previous value", func(t *testing.T) {
+		got, err := ParseString("c = ${c}")
+		assertError(t, err, errors.New("could not resolve substitution: ${c} to a value"))
+		assertNil(t, got)
 	})
 }
 
@@ -2154,7 +2209,7 @@ func TestExtractValue(t *testing.T) {
 	t.Run("extract substitution value", func(t *testing.T) {
 		parser := newParser(strings.NewReader("a:${b}"))
 		advanceScanner(t, parser, "$")
-		expected := &Substitution{"b", false}
+		expected := &Substitution{path: "b", optional: false}
 		got, err := parser.extractValue()
 		assertNoError(t, err)
 		assertDeepEqual(t, got, expected)
