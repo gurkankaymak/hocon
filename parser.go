@@ -39,8 +39,9 @@ type parser struct {
 	currentRune             rune
 	lastConsumedWhitespaces string // used in concatenation not to lose whitespaces between values
 	filepath                string
-	rootDir                 string // directory of the top-level parsed file, the classpath() includes are resolved against it
-	lastDurationText        string // the text of the last Duration extracted, which a concatenation uses
+	rootDir                 string   // directory of the top-level parsed file, the classpath() includes are resolved against it
+	lastDurationText        string   // the text of the last Duration extracted, which a concatenation uses
+	path                    []string // the keys of the field whose value is being parsed (see selfReference)
 }
 
 func newParser(src io.Reader) *parser {
@@ -372,35 +373,52 @@ func isSelfReferentialPosition(alternative Value) bool {
 	}
 }
 
-// isSelfReference reports whether the path with the given keys goes, through objects, to a value with alternative whose
-// alternative is being resolved: a reference to the key from its new definition, which refers to the previous value of the key
-func isSelfReference(root Object, keys []string) bool {
+// selfReferenceKind is what a reference is when the key it refers to is being resolved
+type selfReferenceKind int
+
+const (
+	notSelfReference             selfReferenceKind = iota // a cycle
+	selfReference                                         // it refers to the previous value of the key
+	selfReferenceWithoutPrevious                          // it is in the first definition of the key, which has none
+)
+
+// selfReferenceOf returns what a reference with the given keys is: a self-reference if the path goes, through objects,
+// to a value with alternative whose alternative is being resolved (a reference to the key from its new definition,
+// which refers to the previous value of the key), and one without a previous value if it goes to the first definition
+// of the key while that is being resolved as the previous value of a later one, e.g. ${?a} in "a = ${?a} [1]" for the
+// later "a = ${?a} [2]", which is undefined there. A reference inside an object of that definition is a cycle.
+func selfReferenceOf(root Object, keys []string) selfReferenceKind {
 	var value Value = root
+	throughPrevious := false
 
 	for _, key := range keys {
 		object, ok := value.(Object)
 		if !ok {
-			return false
+			return notSelfReference
 		}
 
-		value = object[key]
+		value, throughPrevious = object[key], false
 
 		// a previous value that is already being resolved may itself be another chain of definitions
 		for withAlternative, ok := value.(*valueWithAlternative); ok; withAlternative, ok = value.(*valueWithAlternative) {
 			target := selfReferenced(withAlternative)
 			if target == nil {
-				return false
+				return notSelfReference
 			}
 
 			if target.state == resolvingAlternative {
-				return true
+				return selfReference
 			}
 
-			value = target.value
+			value, throughPrevious = target.value, true
 		}
 	}
 
-	return false
+	if throughPrevious && isSelfReferentialPosition(value) {
+		return selfReferenceWithoutPrevious
+	}
+
+	return notSelfReference
 }
 
 // isObjectValue reports whether the given resolved value is an object, or a concatenation
@@ -421,6 +439,10 @@ func isObjectValue(value Value) bool {
 
 func processSubstitutionType(root Object, substitution *Substitution, r *resolution) (Value, error) {
 	marked, err := visit(root, r.visitedPaths, substitution)
+	if err == errNoPreviousValue {
+		return nil, noPreviousValue(substitution)
+	}
+
 	if err != nil {
 		return nil, err
 	}
@@ -457,18 +479,35 @@ func processSubstitutionType(root Object, substitution *Substitution, r *resolut
 }
 
 // visit marks the path of the given substitution as being resolved and reports whether it did: a path that already is
-// being resolved is a cycle, unless it is a self-reference (see isSelfReference), which refers to another value
+// being resolved is a cycle, unless it is a self-reference (see selfReferenceOf), which refers to another value
 func visit(root Object, visitedPaths map[string]bool, substitution *Substitution) (bool, error) {
 	if _, ok := visitedPaths[substitution.path]; !ok {
 		visitedPaths[substitution.path] = true
 		return true, nil
 	}
 
-	if isSelfReference(root, substitution.pathKeys()) {
+	switch selfReferenceOf(root, substitution.pathKeys()) {
+	case selfReference:
 		return false, nil
+	case selfReferenceWithoutPrevious:
+		return false, errNoPreviousValue
 	}
 
 	return false, &cycleError{substitution: substitution}
+}
+
+// errNoPreviousValue is the error of visit for a self-reference without a previous value (see selfReferenceOf)
+var errNoPreviousValue = errors.New("no previous value")
+
+// noPreviousValue returns the error of the given substitution for a self-reference without a previous value, which is
+// undefined: no error for an optional substitution, without the fallback to the environment variable as in the
+// Lightbend config library, and an error for a required one
+func noPreviousValue(substitution *Substitution) error {
+	if substitution.optional {
+		return nil
+	}
+
+	return errors.New("could not resolve substitution: " + substitution.String() + " to a value")
 }
 
 // cycleError is the error of a substitution whose path is already being resolved (a cycle), it is handled by the
@@ -521,6 +560,10 @@ func lookupPath(root Object, value Value, keys []string, visitedPaths map[string
 		}
 
 		marked, err := visit(root, visitedPaths, v)
+		if err == errNoPreviousValue {
+			return nil, noPreviousValue(v)
+		}
+
 		if err != nil {
 			return nil, err
 		}
@@ -608,6 +651,10 @@ func kindOf(root Object, value Value, visitedPaths map[string]bool) (valueKind, 
 		}
 
 		marked, err := visit(root, visitedPaths, v)
+		if err == errNoPreviousValue {
+			return undefinedValue, noPreviousValue(v)
+		}
+
 		if err != nil {
 			return undefinedValue, err
 		}
@@ -1004,6 +1051,8 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 			return nil, leadingPeriodError(p.scanner.Line, p.scanner.Column)
 		}
 
+		p.path = append(p.path, key)
+
 		p.advance()
 		text := p.scanner.TokenText()
 
@@ -1038,7 +1087,15 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 		}
 
 		switch text {
-		case equalsToken, colonToken:
+		case equalsToken, colonToken, "+":
+			if text == "+" {
+				if p.scanner.Peek() != '=' {
+					return nil, invalidKeyValueSeparatorError(key, text, p.scanner.Line, p.scanner.Column)
+				}
+
+				p.advance() // skip "+", then "=" like the other separators
+			}
+
 			p.advance()
 			p.consumeComments() // the value starts after the comments, its concatenation is checked on that line
 			lastRow = p.scanner.Line
@@ -1063,23 +1120,17 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 				value = concatenated
 			}
 
+			if text == "+" {
+				// "a += b" is "a = ${?a} [b]", as the hocon spec defines it, so it appends to the earlier value of the key
+				// wherever that comes from: an earlier definition, a fallback config or the file that includes this one
+				value = concatenation{p.selfReference(), Array{value}}
+			}
+
 			if existingValue, ok := object[key]; ok {
 				value = overrideValue(existingValue, value)
 			}
 
 			object[key] = value
-		case "+":
-			if p.scanner.Peek() != '=' {
-				return nil, invalidKeyValueSeparatorError(key, text, p.scanner.Line, p.scanner.Column)
-			}
-
-			p.advance()
-			p.advance()
-
-			err := p.parsePlusEqualsValue(object, key)
-			if err != nil {
-				return nil, err
-			}
 		default:
 			if !isNestedObjectPath { // a key must be followed by a separator or an object
 				return nil, invalidKeyValueSeparatorError(key, text, p.scanner.Line, p.scanner.Column)
@@ -1096,6 +1147,8 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 				break
 			}
 		}
+
+		p.path = p.path[:len(p.path)-1]
 
 		if parenthesisBalanced && len(isSubObject) > 0 && isSubObject[0] {
 			return object, nil
@@ -1239,27 +1292,26 @@ func (m merges) value(existing, new Value) Value {
 	return overrideValue(existing, new) // it does not modify the existing value in the other cases
 }
 
-func (p *parser) parsePlusEqualsValue(existingObject Object, key string) error {
-	existingValue, ok := existingObject[key]
-	if !ok {
-		value, err := p.extractValue()
-		if err != nil {
-			return err
-		}
+// selfReference returns the optional substitution of the field whose value is being parsed, e.g. ${?a.b} for the value
+// of b in "a { b += 1 }", which refers to the earlier value of the field
+func (p *parser) selfReference() *Substitution {
+	keys := append([]string(nil), p.path...)
+	quoted := make([]string, len(keys))
+	needsKeys := false
 
-		existingObject[key] = Array{value}
-	} else {
-		if existingValue.Type() != ArrayType {
-			return invalidValueError(fmt.Sprintf("value: %q of the key: %q is not an array", existingValue.String(), key), p.scanner.Line, p.scanner.Pos().Column)
+	for i, key := range keys {
+		quoted[i] = key
+		if key == "" || strings.Contains(key, dotToken) {
+			quoted[i], needsKeys = strconv.Quote(key), true
 		}
-		value, err := p.extractValue()
-		if err != nil {
-			return err
-		}
-		existingObject[key] = append(existingValue.(Array), value)
 	}
 
-	return nil
+	substitution := &Substitution{path: strings.Join(quoted, dotToken), optional: true}
+	if needsKeys {
+		substitution.keys = keys // the path cannot be split at the periods (see Substitution)
+	}
+
+	return substitution
 }
 
 func (p *parser) validateIncludeValue() (*include, error) {

@@ -627,19 +627,13 @@ func TestExtractObject(t *testing.T) {
 		assertDeepEqual(t, got, expected)
 	})
 
-	t.Run("return the error if any error occurs in parsePlusEquals method", func(t *testing.T) {
-		parser := newParser(strings.NewReader("{a:1,a+=2}"))
+	t.Run("extract object with the += separator as a self-reference followed by an array of the value", func(t *testing.T) {
+		parser := newParser(strings.NewReader("{a+=1, b { c += 2 }}"))
 		parser.advance()
-		expectedError := invalidValueError(fmt.Sprintf("value: %q of the key: %q is not an array", "1", "a"), 1, 10)
-		got, err := parser.extractObject()
-		assertError(t, err, expectedError)
-		assertNil(t, got)
-	})
-
-	t.Run("extract object with the += separator", func(t *testing.T) {
-		parser := newParser(strings.NewReader("{a+=1}"))
-		parser.advance()
-		expected := Object{"a": Array{Int(1)}}
+		expected := Object{
+			"a": concatenation{&Substitution{path: "a", optional: true}, Array{Int(1)}},
+			"b": Object{"c": concatenation{&Substitution{path: "b.c", optional: true}, Array{Int(2)}}},
+		}
 		got, err := parser.extractObject()
 		assertNoError(t, err)
 		assertDeepEqual(t, got, expected)
@@ -1527,6 +1521,17 @@ func TestSelfReferentialSubstitutions(t *testing.T) {
 		parseRepeatedly(t, "a = { b = 1 } { c = 2 } { b = ${a.b} 3 }", &Config{Object{"a": Object{"b": String("1 3"), "c": Int(2)}}})
 		parseRepeatedly(t, "a = { b = 1 }\na = { b = 2 } { b = 3 } { b = ${a.b} }", &Config{Object{"a": Object{"b": Int(3)}}})
 	})
+
+	t.Run("resolve the self-reference of the first definition of a key to undefined when a later definition refers to it", func(t *testing.T) {
+		parseRepeatedly(t, "a = ${?a} [1]\na = ${?a} [2]\na = ${?a} [3]\ns = ${?s}x\ns = ${?s}y\nx { b = ${?x.b} [1] }\nx { b = ${?x.b} [2] }",
+			&Config{Object{"a": Array{Int(1), Int(2), Int(3)}, "s": String("xy"), "x": Object{"b": Array{Int(1), Int(2)}}}})
+	})
+
+	t.Run("return an error for a required self-reference of the first definition of a key", func(t *testing.T) {
+		got, err := ParseString("a = ${a} [1]\na = ${?a} [2]")
+		assertError(t, err, errors.New("could not resolve substitution: ${a} to a value"))
+		assertNil(t, got)
+	})
 }
 
 func TestDuplicateKeysWithSubstitutions(t *testing.T) {
@@ -2301,51 +2306,58 @@ func TestConcatenations(t *testing.T) {
 	})
 }
 
-func TestParsePlusEqualsValue(t *testing.T) {
-	t.Run("create an array that contains the value if the existingItems map does not contain a value with the given key", func(t *testing.T) {
-		parser := newParser(strings.NewReader("a += 42"))
-		advanceScanner(t, parser, "42")
-		existingItems := Object{}
-		expected := Object{"a": Array{Int(42)}}
-		err := parser.parsePlusEqualsValue(existingItems, "a")
+func TestPlusEquals(t *testing.T) {
+	t.Run("create an array with the value if the key has no earlier value", func(t *testing.T) {
+		got, err := ParseString("a += 42")
 		assertNoError(t, err)
-		assertDeepEqual(t, existingItems, expected)
+		assertDeepEqual(t, got, &Config{Object{"a": Array{Int(42)}}})
 	})
 
-	t.Run("return the error received from extractValue method if any, if the existingItems map does not contain a value with the given key", func(t *testing.T) {
-		parser := newParser(strings.NewReader("a += [42"))
-		advanceScanner(t, parser, "[")
-		err := parser.parsePlusEqualsValue(Object{}, "a")
-		expectedError := invalidArrayError("parenthesis do not match", 1, 7)
-		assertError(t, err, expectedError)
-	})
-
-	t.Run("return an error if the existingItems map contains non-array value with the given key", func(t *testing.T) {
-		parser := newParser(strings.NewReader("a: 1, a += 42"))
-		advanceScanner(t, parser, "42")
-		existingItems := Object{"a": Int(1)}
-		err := parser.parsePlusEqualsValue(existingItems, "a")
-		expectedError := invalidValueError(fmt.Sprintf("value: %q of the key: %q is not an array", "1", "a"), 1, 14)
-		assertError(t, err, expectedError)
-	})
-
-	t.Run("return the error received from extractValue method if any, if the existingItems map contains an array with the given key", func(t *testing.T) {
-		parser := newParser(strings.NewReader("a: [5], a += {42"))
-		advanceScanner(t, parser, "{")
-		existingItems := Object{"a": Array{Int(5)}}
-		err := parser.parsePlusEqualsValue(existingItems, "a")
-		expectedError := invalidKeyValueSeparatorError("42", "", 1, 17)
-		assertError(t, err, expectedError)
-	})
-
-	t.Run("append the value if the existingItems map contains an array with the given key", func(t *testing.T) {
-		parser := newParser(strings.NewReader("a: [5], a += 42"))
-		advanceScanner(t, parser, "42")
-		existingItems := Object{"a": Array{Int(5)}}
-		expected := Object{"a": Array{Int(5), Int(42)}}
-		err := parser.parsePlusEqualsValue(existingItems, "a")
+	t.Run("append the value to the earlier array of the key", func(t *testing.T) {
+		got, err := ParseString("a: [5], a += 42\nb += 1\nb += 2")
 		assertNoError(t, err)
-		assertDeepEqual(t, existingItems, expected)
+		assertDeepEqual(t, got, &Config{Object{"a": Array{Int(5), Int(42)}, "b": Array{Int(1), Int(2)}}})
+	})
+
+	t.Run("append the value to the earlier value of the key in another object block or path expression", func(t *testing.T) {
+		got, err := ParseString("x { a = [0] }\nx { a += 1 }\nx.a += 2")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"x": Object{"a": Array{Int(0), Int(1), Int(2)}}}})
+	})
+
+	t.Run("append the value to an earlier value of the key that resolves to an array", func(t *testing.T) {
+		got, err := ParseString("a = ${x}\na += 2\nx = [1]\nb = ${?nonExisting}\nb += 1\nc = [1] [2]\nc += 3")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"a": Array{Int(1), Int(2)},
+			"x": Array{Int(1)},
+			"b": Array{Int(1)},
+			"c": Array{Int(1), Int(2), Int(3)},
+		}})
+	})
+
+	t.Run("append a concatenated value", func(t *testing.T) {
+		got, err := ParseString("a = [1]\na += 2 3")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": Array{Int(1), String("2 3")}}})
+	})
+
+	t.Run("append the value to the earlier array of the key in the including file", func(t *testing.T) {
+		got, err := ParseResource("testdata/plus-equals.conf")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"p": Array{String("a"), String("b")}}})
+	})
+
+	t.Run("return an error if the earlier value of the key is not an array", func(t *testing.T) {
+		got, err := ParseString("a: 1, a += 42")
+		assertError(t, err, invalidConcatenationError())
+		assertNil(t, got)
+	})
+
+	t.Run("return the error of the value", func(t *testing.T) {
+		got, err := ParseString("a += [42")
+		assertError(t, err, invalidArrayError("parenthesis do not match", 1, 7))
+		assertNil(t, got)
 	})
 }
 
