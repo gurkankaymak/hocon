@@ -1780,6 +1780,40 @@ func TestSubstitutionPathsThroughUnresolvedValues(t *testing.T) {
 	})
 }
 
+func TestSubstitutionPathsWithQuotedKeys(t *testing.T) {
+	t.Run("resolve the keys of the quoted parts of a path with their periods", func(t *testing.T) {
+		got, err := ParseString("\"a.b\" = x\nc.\"d.e\".f = 1\ngh = 2\nx = ${\"a.b\"}\ny = ${c.\"d.e\".f}\nz = ${g\"h\"}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"a.b": String("x"),
+			"c":   Object{"d.e": Object{"f": Int(1)}},
+			"gh":  Int(2),
+			"x":   String("x"),
+			"y":   Int(1),
+			"z":   Int(2),
+		}})
+	})
+
+	t.Run("resolve a self-reference with a quoted key", func(t *testing.T) {
+		got, err := ParseString("\"a.b\" = x\n\"a.b\" = ${\"a.b\"}y")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a.b": String("xy")}})
+	})
+
+	t.Run("resolve a quoted path to the environment variable", func(t *testing.T) {
+		t.Setenv("TEST_ENV", "test")
+		got, err := ParseString("x = ${\"TEST_ENV\"}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"x": String("test")}})
+	})
+
+	t.Run("return an error for a quoted key that is not in the config", func(t *testing.T) {
+		got, err := ParseString("a { b = 1 }\nx = ${\"a.b\"}")
+		assertError(t, err, errors.New("could not resolve substitution: ${\"a.b\"} to a value"))
+		assertNil(t, got)
+	})
+}
+
 func TestValuesReferredToMoreThanOnce(t *testing.T) {
 	t.Run("resolve, copy and merge a chain of values that refer to the previous one twice in linear time", func(t *testing.T) {
 		for _, format := range []string{"a%d = [${a%d}, ${a%d}]", "a%d = { l = ${a%d}, r = ${a%d} }", "a%d = ${a%d} { k = ${a%d} }"} {
@@ -2988,6 +3022,15 @@ func TestExtractSubstitution(t *testing.T) {
 		parser := newParser(strings.NewReader("a:${?b.c}"))
 		advanceScanner(t, parser, "$")
 		expected := &Substitution{path: "b.c", optional: true}
+		substitution, err := parser.extractSubstitution()
+		assertNoError(t, err)
+		assertDeepEqual(t, substitution, expected)
+	})
+
+	t.Run("keep the periods of the quoted parts of the path in its keys", func(t *testing.T) {
+		parser := newParser(strings.NewReader(`a:${b."c.d"e.""}`))
+		advanceScanner(t, parser, "$")
+		expected := &Substitution{path: `b."c.d"e.""`, optional: false, keys: []string{"b", "c.de", ""}}
 		substitution, err := parser.extractSubstitution()
 		assertNoError(t, err)
 		assertDeepEqual(t, substitution, expected)

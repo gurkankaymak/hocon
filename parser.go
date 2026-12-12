@@ -372,12 +372,12 @@ func isSelfReferentialPosition(alternative Value) bool {
 	}
 }
 
-// isSelfReference reports whether the given path goes, through objects, to a value with alternative whose alternative
-// is being resolved: a reference to the key from its new definition, which refers to the previous value of the key
-func isSelfReference(root Object, path string) bool {
+// isSelfReference reports whether the path with the given keys goes, through objects, to a value with alternative whose
+// alternative is being resolved: a reference to the key from its new definition, which refers to the previous value of the key
+func isSelfReference(root Object, keys []string) bool {
 	var value Value = root
 
-	for _, key := range strings.Split(path, dotToken) {
+	for _, key := range keys {
 		object, ok := value.(Object)
 		if !ok {
 			return false
@@ -425,7 +425,7 @@ func processSubstitutionType(root Object, substitution *Substitution, r *resolut
 		return nil, err
 	}
 
-	foundValue, err := lookupPath(root, root, strings.Split(substitution.path, dotToken), r.visitedPaths)
+	foundValue, err := lookupPath(root, root, substitution.pathKeys(), r.visitedPaths)
 	if err == nil && foundValue != nil {
 		err = processSubstitution(root, foundValue, r, func(v Value) { foundValue = v })
 	}
@@ -445,7 +445,7 @@ func processSubstitutionType(root Object, substitution *Substitution, r *resolut
 	// the path is not defined, or its value is itself an unresolved optional substitution or a concatenation
 	// of only such substitutions, fall back to the environment variable
 
-	if env, ok := os.LookupEnv(substitution.path); ok {
+	if env, ok := os.LookupEnv(strings.Join(substitution.pathKeys(), dotToken)); ok {
 		return String(env), nil
 	}
 
@@ -464,7 +464,7 @@ func visit(root Object, visitedPaths map[string]bool, substitution *Substitution
 		return true, nil
 	}
 
-	if isSelfReference(root, substitution.path) {
+	if isSelfReference(root, substitution.pathKeys()) {
 		return false, nil
 	}
 
@@ -696,7 +696,7 @@ func lookupValueWithObjectAlternative(root Object, withAlternative *valueWithAlt
 // configuration if it is defined there, otherwise the environment variable, and a missing required substitution is an
 // error. The caller marks the substitution path as visited.
 func substitutionTarget(root Object, substitution *Substitution, visitedPaths map[string]bool) (Value, valueKind, error) {
-	target, err := lookupPath(root, root, strings.Split(substitution.path, dotToken), visitedPaths)
+	target, err := lookupPath(root, root, substitution.pathKeys(), visitedPaths)
 	if err != nil {
 		return nil, undefinedValue, err
 	}
@@ -706,7 +706,7 @@ func substitutionTarget(root Object, substitution *Substitution, visitedPaths ma
 		return target, kind, err
 	}
 
-	if env, ok := os.LookupEnv(substitution.path); ok {
+	if env, ok := os.LookupEnv(strings.Join(substitution.pathKeys(), dotToken)); ok {
 		return String(env), otherValue, nil
 	}
 
@@ -1836,6 +1836,10 @@ func (p *parser) extractSubstitution() (*Substitution, error) {
 
 	var pathBuilder strings.Builder
 
+	var keys []string       // the keys of the path, kept if a part of it is quoted (see Substitution)
+	var key strings.Builder // the key that is being read
+	quoted := false
+
 	parenthesisBalanced := false
 
 	var previousToken string
@@ -1843,6 +1847,25 @@ func (p *parser) extractSubstitution() (*Substitution, error) {
 	for tok := p.scanner.Peek(); tok != scanner.EOF; tok = p.scanner.Peek() {
 		if isComment(token, p.scanner.Peek()) {
 			return nil, invalidSubstitutionError("comments are not allowed inside substitutions", p.scanner.Line, p.scanner.Column)
+		}
+
+		if p.currentRune == scanner.String {
+			unquoted, err := p.unquote(token)
+			if err != nil {
+				return nil, err
+			}
+
+			key.WriteString(unquoted) // the periods of a quoted part do not separate keys
+			quoted = true
+		} else {
+			for i, part := range strings.Split(token, dotToken) {
+				if i > 0 {
+					keys = append(keys, key.String())
+					key.Reset()
+				}
+
+				key.WriteString(part)
+			}
 		}
 
 		pathBuilder.WriteString(token)
@@ -1877,7 +1900,13 @@ func (p *parser) extractSubstitution() (*Substitution, error) {
 		return nil, invalidSubstitutionError("missing closing parenthesis", p.scanner.Line, p.scanner.Column)
 	}
 
-	return &Substitution{path: pathBuilder.String(), optional: optional}, nil
+	if !quoted {
+		return &Substitution{path: pathBuilder.String(), optional: optional}, nil
+	}
+
+	keys = append(keys, key.String())
+
+	return &Substitution{path: pathBuilder.String(), optional: optional, keys: keys}, nil
 }
 
 func (p *parser) consumeComment() {

@@ -776,11 +776,23 @@ func (b Boolean) isConcatenable() bool { return true }
 type Substitution struct {
 	path     string
 	optional bool
+	// the keys of the path if it has a quoted part, which can contain periods, e.g. a and b.c for ${a."b.c"},
+	// a path without one is split at the periods
+	keys []string
 }
 
 // Type Substitution
 func (s *Substitution) Type() Type           { return SubstitutionType }
 func (s *Substitution) isConcatenable() bool { return true }
+
+// pathKeys returns the keys of the path of the substitution
+func (s *Substitution) pathKeys() []string {
+	if s.keys != nil {
+		return s.keys
+	}
+
+	return strings.Split(s.path, dotToken)
+}
 
 // String method returns the string representation of the Substitution
 func (s *Substitution) String() string {
