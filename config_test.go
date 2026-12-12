@@ -735,6 +735,17 @@ func TestWithFallback(t *testing.T) {
 		got := config5.WithFallback(config6)
 		assertDeepEqual(t, got, config6)
 	})
+
+	t.Run("merge the current config only into the key it overrides if the fallback config has the value in more than one place", func(t *testing.T) {
+		fallback, err := ParseString("a = { x = 1 }\nb = ${a}")
+		assertNoError(t, err)
+		current, err := ParseString("a = { y = 2 }")
+		assertNoError(t, err)
+
+		got := current.WithFallback(fallback)
+		assertDeepEqual(t, got, &Config{Object{"a": Object{"x": Int(1), "y": Int(2)}, "b": Object{"x": Int(1)}}})
+		assertDeepEqual(t, fallback, &Config{Object{"a": Object{"x": Int(1)}, "b": Object{"x": Int(1)}}})
+	})
 }
 
 func TestResolve(t *testing.T) {

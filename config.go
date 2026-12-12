@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -426,10 +427,8 @@ func (c *Config) HasPath(path string) bool {
 func (c *Config) WithFallback(fallback *Config) *Config {
 	if current, ok := c.root.(Object); ok {
 		if fallbackObject, ok := fallback.root.(Object); ok {
-			resultConfig := fallbackObject.copy()
-			mergeObjects(resultConfig, current.copy())
-
-			return resultConfig.ToConfig()
+			// merged from copies, so that the result does not share any value with the two configs
+			return mergedObject(fallbackObject.copy(), current.copy()).ToConfig()
 		}
 	}
 
@@ -604,44 +603,102 @@ func (o Object) find(path string) Value {
 }
 
 func (o Object) copy() Object {
-	result := Object{}
-
-	for k, v := range o {
-		result[k] = copyValue(v)
-	}
-
-	return result
+	return copyValue(o).(Object)
 }
 
 // copyValue deep-copies the values that the substitution resolution modifies in place
 // (objects, arrays, concatenations and values with alternatives), so that resolving a
 // config does not modify the configs it was created from; the other values are immutable
-// and are returned as they are
+// and are returned as they are. An array, object or concatenation that is in more than one
+// place of the given value (see containerIDOf) is copied once, and the copy is in all of them.
 func copyValue(value Value) Value {
+	return copies{}.copy(value)
+}
+
+// copies has the copies that copyValue made of the arrays, objects and concatenations
+type copies map[containerID]copied
+
+type copied struct {
+	container Value // kept with its id, so that its memory is not reused for another container while the id is in use
+	copy      Value
+}
+
+func (c copies) copy(value Value) Value {
+	id, isContainer := containerIDOf(value)
+	if isContainer {
+		if done, ok := c[id]; ok {
+			return done.copy
+		}
+	}
+
+	var result Value
+
 	switch v := value.(type) {
 	case Object:
-		return v.copy()
+		object := make(Object, len(v))
+
+		for key, element := range v {
+			object[key] = c.copy(element)
+		}
+
+		result = object
 	case Array:
-		result := make(Array, len(v))
+		array := make(Array, len(v))
 
 		for i, element := range v {
-			result[i] = copyValue(element)
+			array[i] = c.copy(element)
 		}
 
-		return result
+		result = array
 	case concatenation:
-		result := make(concatenation, len(v))
+		concat := make(concatenation, len(v))
 
 		for i, element := range v {
-			result[i] = copyValue(element)
+			concat[i] = c.copy(element)
 		}
 
-		return result
+		result = concat
 	case *valueWithAlternative:
-		return &valueWithAlternative{value: copyValue(v.value), alternative: copyValue(v.alternative)}
+		return &valueWithAlternative{value: c.copy(v.value), alternative: c.copy(v.alternative)}
 	default:
 		return value
 	}
+
+	if isContainer {
+		c[id] = copied{container: value, copy: result}
+	}
+
+	return result
+}
+
+// containerID identifies an array, object or concatenation of a configuration tree. They are references, the resolution
+// puts the value of a substitution in every place that refers to it, e.g. the value of a in both elements of
+// "b = [${a}, ${a}]", so a walk of a resolved tree handles each one once, as walking it again for each place takes
+// exponential time for a chain of such values, e.g. "a1 = [${a0}, ${a0}]", "a2 = [${a1}, ${a1}]" and so on.
+type containerID struct {
+	pointer uintptr
+	length  int // the length of an array or concatenation, -1 for an object
+}
+
+// containerIDOf returns the id of the given value, ok is false if it is not an array, object or concatenation, or if it
+// is empty. A map that has the id as a key must also keep the value, so that its memory is not reused for another value.
+func containerIDOf(value Value) (id containerID, ok bool) {
+	switch v := value.(type) {
+	case Object:
+		if len(v) > 0 {
+			return containerID{pointer: reflect.ValueOf(v).Pointer(), length: -1}, true
+		}
+	case Array:
+		if len(v) > 0 {
+			return containerID{pointer: reflect.ValueOf(v).Pointer(), length: len(v)}, true
+		}
+	case concatenation:
+		if len(v) > 0 {
+			return containerID{pointer: reflect.ValueOf(v).Pointer(), length: len(v)}, true
+		}
+	}
+
+	return containerID{}, false
 }
 
 // Array represents an array node in the configuration tree

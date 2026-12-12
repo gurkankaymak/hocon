@@ -904,10 +904,10 @@ func TestResolveSubstitutions(t *testing.T) {
 
 		var err error
 
-		visitedPaths := make(map[string]bool)
-		err = processSubstitution(object, object.find("c"), visitedPaths, func(foundValue Value) { object["c"] = foundValue })
+		r := newResolution()
+		err = processSubstitution(object, object.find("c"), r, func(foundValue Value) { object["c"] = foundValue })
 		assertNoError(t, err)
-		err = processSubstitution(object, object.find("b"), visitedPaths, func(foundValue Value) { object["b"] = foundValue })
+		err = processSubstitution(object, object.find("b"), r, func(foundValue Value) { object["b"] = foundValue })
 		assertNoError(t, err)
 
 		if value != object["b"] {
@@ -928,8 +928,7 @@ func TestResolveSubstitutions(t *testing.T) {
 
 		var err error
 
-		visitedPaths := make(map[string]bool)
-		err = processSubstitution(object, object.find("a"), visitedPaths, func(foundValue Value) { object["c"] = foundValue })
+		err = processSubstitution(object, object.find("a"), newResolution(), func(foundValue Value) { object["c"] = foundValue })
 		expectedErr := errors.New("detected substitution cycle: ${b}")
 		assertError(t, err, expectedErr)
 	})
@@ -1762,6 +1761,50 @@ func TestSubstitutionPathsThroughUnresolvedValues(t *testing.T) {
 			}
 			assertNil(t, got)
 		}
+	})
+}
+
+func TestValuesReferredToMoreThanOnce(t *testing.T) {
+	t.Run("resolve, copy and merge a chain of values that refer to the previous one twice in linear time", func(t *testing.T) {
+		for _, format := range []string{"a%d = [${a%d}, ${a%d}]", "a%d = { l = ${a%d}, r = ${a%d} }", "a%d = ${a%d} { k = ${a%d} }"} {
+			input := "a0 = { x = [1, ${?nonExisting}] }"
+			for i := 1; i <= 40; i++ {
+				input += "\n" + fmt.Sprintf(format, i, i-1, i-1)
+			}
+
+			// each value is twice the size of the previous one as a tree, walking it as a tree would never finish
+			done := make(chan error, 1)
+			go func() {
+				config, err := ParseString(input)
+				if err == nil {
+					_, err = config.WithFallback(config).Resolve()
+				}
+				done <- err
+			}()
+
+			select {
+			case err := <-done:
+				assertNoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatalf("parsing and resolving a chain of 40 values did not finish in 10 seconds: %q", format)
+			}
+		}
+	})
+
+	t.Run("resolve the values that an array refers to more than once", func(t *testing.T) {
+		got, err := ParseString("a0 = [1, ${?nonExisting}]\na1 = [${a0}, ${a0}]\na2 = [${a1}, ${a1}]")
+		assertNoError(t, err)
+		a1 := Array{Array{Int(1)}, Array{Int(1)}}
+		assertDeepEqual(t, got, &Config{Object{"a0": Array{Int(1)}, "a1": a1, "a2": Array{a1, a1}}})
+	})
+
+	t.Run("not modify an object that a concatenation refers to more than once when merging objects into it", func(t *testing.T) {
+		got, err := ParseString("a = { c = { x = 1 } }\nb = ${a} { k = ${a} } { c { y = 1 } }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"a": Object{"c": Object{"x": Int(1)}},
+			"b": Object{"c": Object{"x": Int(1), "y": Int(1)}, "k": Object{"c": Object{"x": Int(1)}}},
+		}})
 	})
 }
 

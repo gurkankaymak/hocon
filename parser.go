@@ -163,9 +163,7 @@ func (p *parser) advance() {
 }
 
 func resolveSubstitutions(root Object, valueOptional ...Value) error {
-	visitedPaths := make(map[string]bool)
-
-	err := resolveAcyclicSubstitutions(root, visitedPaths, valueOptional...)
+	err := resolveAcyclicSubstitutions(root, newResolution(), valueOptional...)
 	if err != nil {
 		return err
 	}
@@ -179,7 +177,20 @@ func resolveSubstitutions(root Object, valueOptional ...Value) error {
 	return nil
 }
 
-func resolveAcyclicSubstitutions(root Object, visitedPaths map[string]bool, valueOptional ...Value) error {
+// resolution is the state of the resolution of the substitutions of a configuration tree
+type resolution struct {
+	visitedPaths map[string]bool // the paths of the substitutions that are being resolved (see visit)
+	// the arrays, objects and concatenations whose substitutions are all resolved (see containerIDOf), a value that
+	// more than one substitution refers to is not walked again for each of them, which would take exponential time for
+	// a chain of such values, e.g. "a1 = [${a0}, ${a0}]", "a2 = [${a1}, ${a1}]" and so on
+	resolved map[containerID]Value
+}
+
+func newResolution() *resolution {
+	return &resolution{visitedPaths: map[string]bool{}, resolved: map[containerID]Value{}}
+}
+
+func resolveAcyclicSubstitutions(root Object, r *resolution, valueOptional ...Value) error {
 	var value Value
 	if valueOptional == nil {
 		value = root
@@ -187,24 +198,31 @@ func resolveAcyclicSubstitutions(root Object, visitedPaths map[string]bool, valu
 		value = valueOptional[0]
 	}
 
+	id, isContainer := containerIDOf(value)
+	if isContainer {
+		if _, resolved := r.resolved[id]; resolved {
+			return nil
+		}
+	}
+
 	switch v := value.(type) {
 	case Array:
 		for i, value := range v {
-			err := processSubstitution(root, value, visitedPaths, func(foundValue Value) { v[i] = foundValue })
+			err := processSubstitution(root, value, r, func(foundValue Value) { v[i] = foundValue })
 			if err != nil {
 				return err
 			}
 		}
 	case concatenation:
 		for i, value := range v {
-			err := processSubstitution(root, value, visitedPaths, func(foundValue Value) { v[i] = foundValue })
+			err := processSubstitution(root, value, r, func(foundValue Value) { v[i] = foundValue })
 			if err != nil {
 				return err
 			}
 		}
 	case Object:
 		for key, value := range v {
-			err := processSubstitution(root, value, visitedPaths, func(foundValue Value) { v[key] = foundValue })
+			err := processSubstitution(root, value, r, func(foundValue Value) { v[key] = foundValue })
 			if err != nil {
 				return err
 			}
@@ -213,10 +231,14 @@ func resolveAcyclicSubstitutions(root Object, visitedPaths map[string]bool, valu
 		return invalidValueError("substitutions are only allowed in field values and array elements", 0, 0)
 	}
 
+	if isContainer {
+		r.resolved[id] = value
+	}
+
 	return nil
 }
 
-func processSubstitution(root Object, value Value, visitedPaths map[string]bool, resolveFunc func(value Value)) error {
+func processSubstitution(root Object, value Value, r *resolution, resolveFunc func(value Value)) error {
 	if value == nil {
 		// an optional substitution that was already resolved to "undefined" while resolving
 		// another reference to the same array, object or concatenation
@@ -224,16 +246,16 @@ func processSubstitution(root Object, value Value, visitedPaths map[string]bool,
 	}
 
 	if valueType := value.Type(); valueType == SubstitutionType {
-		processed, err := processSubstitutionType(root, value.(*Substitution), visitedPaths)
+		processed, err := processSubstitutionType(root, value.(*Substitution), r)
 		if err != nil {
 			return err
 		}
 		resolveFunc(processed)
 		return nil
 	} else if valueType == valueWithAlternativeType {
-		return processValueWithAlternative(root, value.(*valueWithAlternative), visitedPaths, resolveFunc)
+		return processValueWithAlternative(root, value.(*valueWithAlternative), r, resolveFunc)
 	} else if valueType == ObjectType || valueType == ArrayType || valueType == ConcatenationType {
-		return resolveAcyclicSubstitutions(root, visitedPaths, value)
+		return resolveAcyclicSubstitutions(root, r, value)
 	}
 
 	return nil
@@ -243,12 +265,12 @@ func processSubstitution(root Object, value Value, visitedPaths map[string]bool,
 // substitution, or a concatenation of only such substitutions) the original value is resolved instead,
 // if it resolves to an object it is merged into the original value when that resolves to an object too,
 // otherwise it overrides the original value, which is not resolved
-func processValueWithAlternative(root Object, withAlternative *valueWithAlternative, visitedPaths map[string]bool, resolveFunc func(value Value)) error {
+func processValueWithAlternative(root Object, withAlternative *valueWithAlternative, r *resolution, resolveFunc func(value Value)) error {
 	if previous, done, ok := previousForSelfReference(withAlternative); ok {
 		defer done()
 
 		resolveFunc(previous)
-		return processSubstitution(root, previous, visitedPaths, resolveFunc)
+		return processSubstitution(root, previous, r, resolveFunc)
 	}
 
 	alternative := withAlternative.alternative
@@ -257,7 +279,7 @@ func processValueWithAlternative(root Object, withAlternative *valueWithAlternat
 		withAlternative.state = resolvingAlternative
 	}
 
-	err := processSubstitution(root, alternative, visitedPaths, func(v Value) { alternative = v })
+	err := processSubstitution(root, alternative, r, func(v Value) { alternative = v })
 	withAlternative.state = notResolving
 
 	if err != nil {
@@ -267,7 +289,7 @@ func processValueWithAlternative(root Object, withAlternative *valueWithAlternat
 	if isUndefined(alternative) {
 		// fall back to the original value, which may itself be or contain a substitution
 		resolveFunc(withAlternative.value)
-		return processSubstitution(root, withAlternative.value, visitedPaths, resolveFunc)
+		return processSubstitution(root, withAlternative.value, r, resolveFunc)
 	}
 
 	if !isObjectValue(alternative) {
@@ -276,7 +298,7 @@ func processValueWithAlternative(root Object, withAlternative *valueWithAlternat
 	}
 
 	value := withAlternative.value
-	if err := processSubstitution(root, value, visitedPaths, func(v Value) { value = v }); err != nil {
+	if err := processSubstitution(root, value, r, func(v Value) { value = v }); err != nil {
 		return err
 	}
 
@@ -390,19 +412,19 @@ func isObjectValue(value Value) bool {
 	return false
 }
 
-func processSubstitutionType(root Object, substitution *Substitution, visitedPaths map[string]bool) (Value, error) {
-	marked, err := visit(root, visitedPaths, substitution)
+func processSubstitutionType(root Object, substitution *Substitution, r *resolution) (Value, error) {
+	marked, err := visit(root, r.visitedPaths, substitution)
 	if err != nil {
 		return nil, err
 	}
 
-	foundValue, err := lookupPath(root, root, strings.Split(substitution.path, dotToken), visitedPaths)
+	foundValue, err := lookupPath(root, root, strings.Split(substitution.path, dotToken), r.visitedPaths)
 	if err == nil && foundValue != nil {
-		err = processSubstitution(root, foundValue, visitedPaths, func(v Value) { foundValue = v })
+		err = processSubstitution(root, foundValue, r, func(v Value) { foundValue = v })
 	}
 
 	if marked {
-		delete(visitedPaths, substitution.path)
+		delete(r.visitedPaths, substitution.path)
 	}
 
 	if err != nil {
@@ -710,10 +732,43 @@ func isUndefined(value Value) bool {
 // resolves the remaining concatenations: objects are merged, arrays are appended
 // and string values are flattened into single String values
 func normalize(value Value) (Value, error) {
+	return normalization{}.normalize(value)
+}
+
+// normalization has the results of normalize for the arrays, objects and concatenations it has normalized (see
+// containerIDOf), a value that the resolution put in more than one place is normalized once
+type normalization map[containerID]normalized
+
+type normalized struct {
+	container Value // kept with its id, so that its memory is not reused for another container while the id is in use
+	result    Value
+}
+
+func (n normalization) normalize(value Value) (Value, error) {
+	id, isContainer := containerIDOf(value)
+	if isContainer {
+		if done, ok := n[id]; ok {
+			return done.result, nil
+		}
+	}
+
+	result, err := n.normalizeValue(value)
+	if err != nil {
+		return nil, err
+	}
+
+	if isContainer {
+		n[id] = normalized{container: value, result: result}
+	}
+
+	return result, nil
+}
+
+func (n normalization) normalizeValue(value Value) (Value, error) {
 	switch v := value.(type) {
 	case Object:
 		for key, element := range v {
-			resolved, err := normalize(element)
+			resolved, err := n.normalize(element)
 			if err != nil {
 				return nil, err
 			}
@@ -730,7 +785,7 @@ func normalize(value Value) (Value, error) {
 		containsNil := false
 
 		for i, element := range v {
-			resolved, err := normalize(element)
+			resolved, err := n.normalize(element)
 			if err != nil {
 				return nil, err
 			}
@@ -757,7 +812,7 @@ func normalize(value Value) (Value, error) {
 		result := make(concatenation, 0, len(v))
 
 		for _, element := range v {
-			resolved, err := normalize(element)
+			resolved, err := n.normalize(element)
 			if err != nil {
 				return nil, err
 			}
@@ -790,7 +845,7 @@ func normalize(value Value) (Value, error) {
 // object (for the same keys the values of the later objects override the earlier ones),
 // the whitespaces between the concatenated values are ignored, any other value is invalid
 func mergeConcatenatedObjects(concat concatenation) (Value, error) {
-	merged := Object{}
+	merged, m := Object{}, merges{}
 
 	for _, value := range concat {
 		if isWhitespaceString(value) {
@@ -802,9 +857,7 @@ func mergeConcatenatedObjects(concat concatenation) (Value, error) {
 			return nil, invalidConcatenationError()
 		}
 
-		// merge a copy of each part, so that merged owns its nested maps and
-		// the objects referenced by the substitutions are not modified
-		mergeObjects(merged, object.copy())
+		merged = m.object(merged, object)
 	}
 
 	return merged, nil
@@ -1108,6 +1161,70 @@ func overrideValue(existing, new Value) Value {
 	default:
 		return new
 	}
+}
+
+// mergedObject returns the new object merged into the existing one as mergeObjects merges them, but without modifying
+// either of them: the existing object is copied, and so is each object of it that an object is merged into, while the
+// other values stay shared. A config can have the same value in more than one place (see containerIDOf), merging into
+// it in place would change it in all of them, and copying whole objects before merging copies such a value once for
+// each place, which takes exponential time for a chain of objects that extend the previous one, e.g. "a2 = ${a1} { b = ${a1} }"
+func mergedObject(existing, new Object) Object {
+	return merges{}.object(existing, new)
+}
+
+// merges has the objects that a merge made, by the ids of the two objects it merged (see containerIDOf), so that the
+// same two objects in more than one place of the merged values are merged once
+type merges map[[2]containerID]merge
+
+type merge struct {
+	existing, new Object // kept with their ids, so that their memory is not reused for other objects
+	merged        Object
+}
+
+func (m merges) object(existing, new Object) Object {
+	existingID, existingIsContainer := containerIDOf(existing)
+	newID, newIsContainer := containerIDOf(new)
+	if existingIsContainer && newIsContainer {
+		if done, ok := m[[2]containerID{existingID, newID}]; ok {
+			return done.merged
+		}
+	}
+
+	merged := make(Object, len(existing)+len(new))
+	for key, value := range existing {
+		merged[key] = value
+	}
+
+	for key, value := range new {
+		if existingValue, ok := merged[key]; ok && existingValue != nil && value != nil {
+			value = m.value(existingValue, value)
+		}
+
+		if value != nil {
+			merged[key] = value
+		}
+	}
+
+	if existingIsContainer && newIsContainer {
+		m[[2]containerID{existingID, newID}] = merge{existing: existing, new: new, merged: merged}
+	}
+
+	return merged
+}
+
+// value returns the value of a key that is defined with the existing value and then again with the new one, as
+// overrideValue does, but without modifying the existing value
+func (m merges) value(existing, new Value) Value {
+	switch v := new.(type) {
+	case Object:
+		if existingObject, ok := existing.(Object); ok {
+			return m.object(existingObject, v)
+		}
+	case *valueWithAlternative:
+		return &valueWithAlternative{value: m.value(existing, v.value), alternative: v.alternative}
+	}
+
+	return overrideValue(existing, new) // it does not modify the existing value in the other cases
 }
 
 func (p *parser) parsePlusEqualsValue(existingObject Object, key string) error {
