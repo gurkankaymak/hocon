@@ -1545,6 +1545,25 @@ func TestConcatenations(t *testing.T) {
 		}})
 	})
 
+	t.Run("not modify the referenced object when it is extended in a concatenation", func(t *testing.T) {
+		got, err := ParseString("base : { props : { a : 1 } }\nderived : ${base} { props : { b : 2 } }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"base":    Object{"props": Object{"a": Int(1)}},
+			"derived": Object{"props": Object{"a": Int(1), "b": Int(2)}},
+		}})
+	})
+
+	t.Run("not modify the referenced object when it is extended by multiple concatenations", func(t *testing.T) {
+		got, err := ParseString("base : { props : { a : 1 } }\nfirst : ${base} { props : { b : 2 } }\nsecond : ${base} { props : { c : 3 } }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"base":   Object{"props": Object{"a": Int(1)}},
+			"first":  Object{"props": Object{"a": Int(1), "b": Int(2)}},
+			"second": Object{"props": Object{"a": Int(1), "c": Int(3)}},
+		}})
+	})
+
 	t.Run("concatenate the arrays with a substitution in the middle", func(t *testing.T) {
 		got, err := ParseString("x : [2, 3]\na : [1] ${x} [4]")
 		assertNoError(t, err)
