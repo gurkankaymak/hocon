@@ -1300,6 +1300,50 @@ func TestOmitUnresolvedOptionalSubstitutions(t *testing.T) {
 			"outer": Object{"a": Object{"z": Int(1), "y": Int(2)}},
 		}})
 	})
+
+	// the fields are resolved in the random order of the map iteration, so the inputs are parsed repeatedly
+	for _, tc := range []struct {
+		name     string
+		input    string
+		expected Object
+	}{
+		{"omit an optional substitution that refers to the object it is in", "a = { b = ${?a} }", Object{"a": Object{}}},
+		{"omit the optional substitutions that refer to each other", "x = ${?c}\nc = ${?x}", Object{}},
+		{"omit the optional substitutions of a longer cycle", "x = ${?y}\ny = ${?z}\nz = ${?x}", Object{}},
+		{"omit the optional substitutions of a cycle inside an object", "a = { b = ${?a.c}, c = ${?a.b} }", Object{"a": Object{}}},
+		{"omit an optional substitution that is part of a cycle through an object", "x = ${?c}\nc = { d = ${?x} }",
+			Object{"x": Object{}, "c": Object{}}},
+		{"omit an optional substitution that is part of a cycle from an array", "a = [1, ${?a}]", Object{"a": Array{Int(1)}}},
+		{"keep the rest of a concatenation that is part of a cycle", "x = ${?y}${?z}\ny = ${?x}\nz = 1",
+			Object{"x": Int(1), "y": Int(1), "z": Int(1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := 0; i < 50; i++ {
+				got, err := ParseString(tc.input)
+				assertNoError(t, err)
+				assertDeepEqual(t, got, &Config{tc.expected})
+			}
+		})
+	}
+
+	t.Run("not resolve an optional substitution that is part of a cycle to the environment variable", func(t *testing.T) {
+		t.Setenv("TEST_ENV", "test")
+		got, err := ParseString("TEST_ENV = { b = ${?TEST_ENV} }")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"TEST_ENV": Object{}}})
+	})
+
+	t.Run("return an error if a required substitution is part of a cycle with an optional one", func(t *testing.T) {
+		for _, input := range []string{"x = ${c}\nc = ${?x}", "x = ${?c}\nc = ${x}"} {
+			for i := 0; i < 50; i++ {
+				got, err := ParseString(input)
+				if err == nil {
+					t.Fatalf("expected an error for %q but did not get one", input)
+				}
+				assertNil(t, got)
+			}
+		}
+	})
 }
 
 func TestSelfReferentialSubstitutions(t *testing.T) {

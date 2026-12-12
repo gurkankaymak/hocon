@@ -408,7 +408,8 @@ func processSubstitutionType(root Object, substitution *Substitution, visitedPat
 		}
 
 		if err != nil {
-			return nil, err
+			// nil for an optional substitution that is part of a cycle, which is undefined
+			return nil, handleCycle(substitution, err)
 		}
 	}
 
@@ -441,7 +442,34 @@ func visit(root Object, visitedPaths map[string]bool, substitution *Substitution
 		return false, nil
 	}
 
-	return false, errors.New("detected substitution cycle: " + substitution.String())
+	return false, &cycleError{substitution: substitution}
+}
+
+// cycleError is the error of a substitution whose path is already being resolved (a cycle), it is handled by the
+// substitution whose lookup reached it (see handleCycle)
+type cycleError struct {
+	substitution *Substitution
+}
+
+func (e *cycleError) Error() string {
+	return "detected substitution cycle: " + e.substitution.String()
+}
+
+// handleCycle returns the error of the lookup of the given substitution after handling a cycle as the Lightbend config
+// library does: an optional substitution that is part of a cycle is undefined (no error), without the fallback to the
+// environment variable, e.g. b in "a = { b = ${?a} }", while for a required one the cycle stays an error, which the
+// substitutions that refer to this one do not handle again
+func handleCycle(substitution *Substitution, err error) error {
+	var cycle *cycleError
+	if !errors.As(err, &cycle) {
+		return err
+	}
+
+	if substitution.optional {
+		return nil
+	}
+
+	return errors.New(cycle.Error())
 }
 
 // lookupPath returns the (not yet resolved) value at the given keys inside the given value, following the values on
@@ -473,10 +501,15 @@ func lookupPath(root Object, value Value, keys []string, visitedPaths map[string
 
 		target, kind, err := substitutionTarget(root, v, visitedPaths)
 		if err != nil || kind != objectValue {
-			return nil, err
+			return nil, handleCycle(v, err)
 		}
 
-		return lookupPath(root, target, keys, visitedPaths)
+		found, err := lookupPath(root, target, keys, visitedPaths)
+		if err != nil {
+			return nil, handleCycle(v, err)
+		}
+
+		return found, nil
 	case *valueWithAlternative:
 		if previous, done, ok := previousForSelfReference(v); ok {
 			defer done()
@@ -550,8 +583,11 @@ func kindOf(root Object, value Value, visitedPaths map[string]bool) (valueKind, 
 		}
 
 		_, kind, err := substitutionTarget(root, v, visitedPaths)
+		if err != nil {
+			return undefinedValue, handleCycle(v, err)
+		}
 
-		return kind, err
+		return kind, nil
 	case *valueWithAlternative:
 		if previous, done, ok := previousForSelfReference(v); ok {
 			defer done()
