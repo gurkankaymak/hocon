@@ -5,10 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Type of an hocon Value
@@ -480,20 +481,41 @@ type String string
 // Type String
 func (s String) Type() Type { return StringType }
 
-var needsQuotingRegex = regexp.MustCompile("[ !\\\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~]+")
+func (s String) String() string { return renderString(string(s)) }
 
-func (s String) String() string {
-	str := string(s)
-	if str == "" {
-		return `""`
-	}
-
-	// A '"' or '\' always requires quoting and escaping, even when no other
-	// character in needsQuotingRegex is present (the regex does not list '\').
-	if needsQuotingRegex.MatchString(str) || strings.ContainsAny(str, "\"\\") {
+// renderString renders str as a hocon string, or key, that parses back to the same string: unquoted if it has only
+// letters, digits and '-', does not start with a digit or '-' and is not read as anything else, otherwise quoted
+func renderString(str string) string {
+	if !canBeUnquoted(str) {
 		return quoteString(str)
 	}
+
 	return str
+}
+
+func canBeUnquoted(str string) bool {
+	if first, _ := utf8.DecodeRuneInString(str); str == "" || unicode.IsDigit(first) || first == '-' {
+		return false
+	}
+
+	// the parser reads them as an include, a boolean or null, yes, no, on and off are booleans here too
+	for _, prefix := range []string{includeToken, "true", "false", "null"} {
+		if strings.HasPrefix(str, prefix) {
+			return false
+		}
+	}
+
+	if isBooleanString(str) {
+		return false
+	}
+
+	for _, r := range str {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '-' {
+			return false
+		}
+	}
+
+	return true
 }
 
 // quoteString renders str as a quoted hocon string, escaping the characters
@@ -558,7 +580,7 @@ func (o Object) String() string {
 	builder.WriteString(objectStartToken)
 
 	for key, value := range o {
-		builder.WriteString(key)
+		builder.WriteString(renderString(key))
 		builder.WriteString(colonToken)
 		builder.WriteString(value.String())
 

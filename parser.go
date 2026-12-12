@@ -1045,24 +1045,25 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 		}
 
 		if strings.HasPrefix(key, `"`) {
+			// a quoted key can have any characters, e.g. "+" or "."
 			unquotedKey, err := p.unquote(key)
 			if err != nil {
 				return nil, err
 			}
 
 			key = unquotedKey
-		}
+		} else {
+			if strings.HasPrefix(key, dotToken) && key != dotToken {
+				key = strings.TrimPrefix(key, dotToken)
+			}
 
-		if strings.HasPrefix(key, dotToken) && key != dotToken {
-			key = strings.TrimPrefix(key, dotToken)
-		}
+			if forbiddenCharacters[key] {
+				return nil, invalidKeyError(key, p.scanner.Line, p.scanner.Column)
+			}
 
-		if forbiddenCharacters[key] {
-			return nil, invalidKeyError(key, p.scanner.Line, p.scanner.Column)
-		}
-
-		if key == dotToken {
-			return nil, leadingPeriodError(p.scanner.Line, p.scanner.Column)
+			if key == dotToken {
+				return nil, leadingPeriodError(p.scanner.Line, p.scanner.Column)
+			}
 		}
 
 		p.path = append(p.path, key)

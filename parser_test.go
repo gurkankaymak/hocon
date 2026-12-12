@@ -627,6 +627,14 @@ func TestExtractObject(t *testing.T) {
 		assertDeepEqual(t, got, expected)
 	})
 
+	t.Run("extract the quoted keys with any characters", func(t *testing.T) {
+		parser := newParser(strings.NewReader(`{"+" = 1, "." = 2, ".a" = 3, b."?" = 4}`))
+		parser.advance()
+		got, err := parser.extractObject()
+		assertNoError(t, err)
+		assertDeepEqual(t, got, Object{"+": Int(1), ".": Int(2), ".a": Int(3), "b": Object{"?": Int(4)}})
+	})
+
 	t.Run("extract object with the += separator as a self-reference followed by an array of the value", func(t *testing.T) {
 		parser := newParser(strings.NewReader("{a+=1, b { c += 2 }}"))
 		parser.advance()

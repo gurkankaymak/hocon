@@ -979,6 +979,28 @@ func TestObject_String(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("render the string values and the keys so they parse back to the same strings and keys", func(t *testing.T) {
+		for _, raw := range []string{"", " ", "a b", "a-b", "-a", "123", "1.5", "10s", "-1", "true", "null", "yes", "off",
+			"include", "a//b", "x\ny", "x\ty", "\u2028", "é", "€", "a.b", "${x}", "#c", "+", "?", ".", ".a", "  lead"} {
+			for _, object := range []Object{{"a": String(raw)}, {raw: Int(1)}} {
+				rendered := object.String()
+
+				reparsed, err := ParseString(rendered)
+				if err != nil {
+					fail(t, err, fmt.Sprintf("%q to parse", rendered))
+					continue
+				}
+
+				assertDeepEqual(t, reparsed.GetRoot(), Value(object))
+			}
+		}
+	})
+
+	t.Run("quote only the strings and keys that are not letters, digits and '-' or that the parser reads as other values", func(t *testing.T) {
+		assertEquals(t, Object{"a": String("a-b")}.String(), "{a:a-b}")
+		assertEquals(t, Object{"a.b": Array{String("123"), String("true"), String("x y")}}.String(), `{"a.b":["123","true","x y"]}`)
+	})
 }
 
 func TestArray_String(t *testing.T) {
