@@ -40,9 +40,6 @@ type parser struct {
 	lastConsumedWhitespaces string // used in concatenation not to lose whitespaces between values
 	filepath                string
 	rootDir                 string // directory of the top-level parsed file, the classpath() includes are resolved against it
-	root                    Object // the top-level object, the earlier values of the fields are looked up in it for self-references
-	objectPath              string // path of the object being parsed, empty for the top-level object
-	unaddressable           int    // > 0 while parsing values a substitution cannot refer to: array elements and keys containing a period
 }
 
 func newParser(src io.Reader) *parser {
@@ -854,9 +851,6 @@ func flattenStrings(concat concatenation) Value {
 
 func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 	object := Object{}
-	if p.root == nil && p.unaddressable == 0 {
-		p.root = object
-	}
 	parenthesisBalanced := true
 
 	if p.scanner.TokenText() == objectStartToken {
@@ -960,9 +954,7 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 
 			lastRow = p.scanner.Line
 
-			restore := p.enterField(key)
 			extractedObject, err := p.extractObject(true)
-			restore()
 			if err != nil {
 				return nil, err
 			}
@@ -974,39 +966,33 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 			}
 		}
 
-		lookBack := func(value Value) Value { return value }
-
 		switch text {
 		case equalsToken, colonToken:
 			p.advance()
 			p.consumeComments() // the value starts after the comments, its concatenation is checked on that line
 			lastRow = p.scanner.Line
 
-			fieldPath, addressable := p.fieldPath(key)
-			restore := p.enterField(key)
 			value, err := p.extractValue()
-			restore()
 			if err != nil {
 				return nil, err
 			}
 
-			keepPrevious := false
-			if addressable {
-				previous := object[key]
-				if previous == nil {
-					previous = p.root.find(fieldPath) // the field was set in an earlier block of an enclosing object
+			// the rest of the line belongs to the value, it is concatenated before the value is combined with an earlier
+			// value of the key, so that a self-reference in any part of it refers to that earlier value, e.g. "a = b ${a}"
+			for p.scanner.Line == lastRow && p.scanner.TokenText() != "" {
+				concatenated, err := p.checkConcatenation(value)
+				if err != nil {
+					return nil, err
 				}
 
-				lookBack = func(value Value) Value { return lookBackSelfReferences(value, fieldPath, previous) }
-				if substitution, ok := value.(*Substitution); ok && substitution.path == fieldPath && previous != nil {
-					// "a = ${a}" or "a = ${?a}" keeps the previous value, which is not merged or concatenated with itself
-					value, keepPrevious = previous, true
-				} else {
-					value = lookBack(value)
+				if concatenated == nil {
+					break
 				}
+
+				value = concatenated
 			}
 
-			if existingValue, ok := object[key]; ok && !keepPrevious {
+			if existingValue, ok := object[key]; ok {
 				value = overrideValue(existingValue, value)
 			}
 
@@ -1037,16 +1023,6 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 
 			if !concatenated {
 				break
-			}
-
-			// the parts follow the earlier value of the key in the alternative if the key is defined again on this line
-			parts, ok := object[key].(concatenation)
-			if withAlternative, isWithAlternative := object[key].(*valueWithAlternative); isWithAlternative {
-				parts, ok = withAlternative.alternative.(concatenation)
-			}
-
-			if ok {
-				parts[len(parts)-1] = lookBack(parts[len(parts)-1])
 			}
 		}
 
@@ -1286,54 +1262,11 @@ func (p *parser) parseIncludedFile(includePath string) (includedObject Object, e
 	return includeParser.extractObject()
 }
 
-// fieldPath returns the path that substitutions use to refer to the field with the given key of the object being parsed,
-// ok is false if they cannot refer to it: the field is in an array element or a key containing a period is on its path
-func (p *parser) fieldPath(key string) (path string, ok bool) {
-	if p.unaddressable > 0 || p.root == nil || strings.Contains(key, dotToken) {
-		return "", false
-	}
-
-	if p.objectPath == "" {
-		return key, true
-	}
-
-	return p.objectPath + dotToken + key, true
-}
-
-// enterField sets the path of the object being parsed to the path of the field with the given key while its value is
-// parsed, the returned function restores it
-func (p *parser) enterField(key string) (restore func()) {
-	objectPath, unaddressable := p.objectPath, p.unaddressable
-
-	if path, ok := p.fieldPath(key); ok {
-		p.objectPath = path
-	} else {
-		p.unaddressable++
-	}
-
-	return func() { p.objectPath, p.unaddressable = objectPath, unaddressable }
-}
-
-// lookBackSelfReferences replaces a self-referential substitution in the value of the field with the given path, like
-// ${?a} in "a = ${?a} [3]", with the previous value of the field as the hocon spec requires. Without a previous value in
-// the parsed text it is kept as it is, the resolution resolves it to a previous value that a fallback config or the
-// including file provides, otherwise an optional one is undefined and a required one is an error. Each part of a
-// concatenation is passed on its own, as the parts are concatenated after they are extracted
-func lookBackSelfReferences(value Value, path string, previous Value) Value {
-	if v, ok := value.(*Substitution); ok && v.path == path && previous != nil {
-		return previous
-	}
-
-	return value
-}
-
 func (p *parser) checkAndConcatenate(object Object, key string) (bool, error) {
 	if lastValue, ok := object[key]; ok && p.canConcatenate(lastValue, p.scanner.TokenText(), p.scanner.Peek()) {
 		lastConsumedWhitespaces := p.lastConsumedWhitespaces
 
-		restore := p.enterField(key)
 		value, err := p.extractValue()
-		restore()
 		if err != nil {
 			return false, err
 		}
@@ -1366,9 +1299,26 @@ func (p *parser) checkConcatenation(lastValue Value) (Value, error) {
 	return nil, nil
 }
 
-// concatenate appends the given value, with the whitespaces before it, to the last value or to its concatenation
-func concatenate(lastValue Value, whitespaces string, value Value) concatenation {
-	if lastConcatenation, ok := lastValue.(concatenation); ok {
+// concatenate appends the given value, with the whitespaces before it, to the last value or to its concatenation. An
+// object that follows an object is merged into it instead, as the Lightbend config library does while parsing, so that
+// a substitution in it refers to the values of the earlier object as the earlier values of its key, e.g. ${a.b} in
+// "a = { b = 1 } { b = ${a.b} 2 }" refers to the 1
+func concatenate(lastValue Value, whitespaces string, value Value) Value {
+	lastConcatenation, isConcatenation := lastValue.(concatenation)
+
+	last := lastValue
+	if isConcatenation {
+		last = lastConcatenation[len(lastConcatenation)-1]
+	}
+
+	if lastObject, ok := last.(Object); ok {
+		if object, ok := value.(Object); ok {
+			mergeObjects(lastObject, object)
+			return lastValue
+		}
+	}
+
+	if isConcatenation {
 		return append(lastConcatenation, String(whitespaces), value)
 	}
 
@@ -1379,9 +1329,6 @@ func (p *parser) extractArray() (Array, error) {
 	if firstToken := p.scanner.TokenText(); firstToken != arrayStartToken {
 		return nil, invalidArrayError(fmt.Sprintf("%q is not an array start token", firstToken), p.scanner.Line, p.scanner.Column)
 	}
-
-	p.unaddressable++
-	defer func() { p.unaddressable-- }()
 
 	p.advance()
 	p.consumeComments()

@@ -1501,6 +1501,17 @@ func TestSelfReferentialSubstitutions(t *testing.T) {
 			assertNil(t, got)
 		}
 	})
+
+	t.Run("return an error for a required self-reference if the previous value is undefined", func(t *testing.T) {
+		got, err := ParseString("a = ${?nonExisting}\na = ${a} 2")
+		assertError(t, err, errors.New("could not resolve substitution: ${a} to a value"))
+		assertNil(t, got)
+	})
+
+	t.Run("resolve a self-reference inside an object to the value in an earlier object of the same concatenation", func(t *testing.T) {
+		parseRepeatedly(t, "a = { b = 1 } { c = 2 } { b = ${a.b} 3 }", &Config{Object{"a": Object{"b": String("1 3"), "c": Int(2)}}})
+		parseRepeatedly(t, "a = { b = 1 }\na = { b = 2 } { b = 3 } { b = ${a.b} }", &Config{Object{"a": Object{"b": Int(3)}}})
+	})
 }
 
 func TestDuplicateKeysWithSubstitutions(t *testing.T) {
