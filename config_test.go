@@ -821,6 +821,31 @@ func TestResolve(t *testing.T) {
 		assertDeepEqual(t, got, &Config{Object{"a": Array{String("5"), String("6")}}})
 	})
 
+	t.Run("omit a nil substitution of a config built in code like a nil value", func(t *testing.T) {
+		var substitution *Substitution
+		config := Object{"a": substitution, "b": Array{substitution, Int(1)}, "c": Object{"d": substitution}}.ToConfig()
+		got, err := config.Resolve()
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"b": Array{Int(1)}, "c": Object{}}})
+	})
+
+	t.Run("resolve the substitutions that refer to a nil substitution as undefined", func(t *testing.T) {
+		var substitution *Substitution
+		config, err := ParseStringUnresolved("b = ${?a}\nc = ${?a.x}")
+		assertNoError(t, err)
+		config.root.(Object)["a"] = substitution
+		got, err := config.Resolve()
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{}})
+
+		config, err = ParseStringUnresolved("b = ${a}")
+		assertNoError(t, err)
+		config.root.(Object)["a"] = substitution
+		got, err = config.Resolve()
+		assertError(t, err, errors.New("could not resolve substitution: ${a} to a value"))
+		assertNil(t, got)
+	})
+
 	t.Run("omit the fields with unresolved optional substitutions", func(t *testing.T) {
 		config, err := ParseStringUnresolved("a = 1\nb = ${?nonExisting}")
 		assertNoError(t, err)

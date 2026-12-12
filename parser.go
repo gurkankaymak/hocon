@@ -245,6 +245,12 @@ func processSubstitution(root Object, value Value, r *resolution, resolveFunc fu
 		return nil
 	}
 
+	if value == (*Substitution)(nil) {
+		// a nil substitution, which only a config built in code can have, is undefined like a nil value
+		resolveFunc(nil)
+		return nil
+	}
+
 	if valueType := value.Type(); valueType == SubstitutionType {
 		processed, err := processSubstitutionType(root, value.(*Substitution), r)
 		if err != nil {
@@ -509,6 +515,10 @@ func lookupPath(root Object, value Value, keys []string, visitedPaths map[string
 	case Object:
 		return lookupPath(root, v[keys[0]], keys[1:], visitedPaths)
 	case *Substitution:
+		if v == nil { // undefined, see processSubstitution
+			return nil, nil
+		}
+
 		marked, err := visit(root, visitedPaths, v)
 		if err != nil {
 			return nil, err
@@ -592,6 +602,10 @@ func kindOf(root Object, value Value, visitedPaths map[string]bool) (valueKind, 
 	case Object:
 		return objectValue, nil
 	case *Substitution:
+		if v == nil { // undefined, see processSubstitution
+			return undefinedValue, nil
+		}
+
 		marked, err := visit(root, visitedPaths, v)
 		if err != nil {
 			return undefinedValue, err
