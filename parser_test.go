@@ -1739,6 +1739,34 @@ func TestParsePlusEqualsValue(t *testing.T) {
 		assertNoError(t, err)
 		assertDeepEqual(t, existingItems, expected)
 	})
+
+	t.Run("append a value made of concatenated values", func(t *testing.T) {
+		got, err := ParseString("a += hello world\na += /usr/bin\na += ${?nonExisting} x\nb = [1]\nb += [2] [3]")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"a": Array{String("hello world"), String("/usr/bin"), String(" x")},
+			"b": Array{Int(1), Array{Int(2), Int(3)}},
+		}})
+	})
+
+	t.Run("append a value made of concatenated values to a field with a dotted key", func(t *testing.T) {
+		got, err := ParseString("a.b += x ${?nonExisting}\na.c = 2")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": Object{"b": Array{String("x ")}, "c": Int(2)}}})
+	})
+
+	t.Run("stop the concatenated value at the end of the line", func(t *testing.T) {
+		got, err := ParseString("a += x y // comment\nb = 1")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": Array{String("x y")}, "b": Int(1)}})
+	})
+
+	t.Run("return the error if any error occurs while concatenating the value", func(t *testing.T) {
+		parser := newParser(strings.NewReader("a += x ${"))
+		advanceScanner(t, parser, "x")
+		err := parser.parsePlusEqualsValue(Object{}, "a")
+		assertError(t, err, invalidSubstitutionError("missing closing parenthesis", 1, 10))
+	})
 }
 
 func TestValidateIncludeValue(t *testing.T) {

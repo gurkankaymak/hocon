@@ -713,7 +713,7 @@ func mergeObjects(existing Object, new Object) {
 func (p *parser) parsePlusEqualsValue(existingObject Object, key string) error {
 	existingValue, ok := existingObject[key]
 	if !ok {
-		value, err := p.extractValue()
+		value, err := p.extractConcatenatedValue()
 		if err != nil {
 			return err
 		}
@@ -723,7 +723,7 @@ func (p *parser) parsePlusEqualsValue(existingObject Object, key string) error {
 		if existingValue.Type() != ArrayType {
 			return invalidValueError(fmt.Sprintf("value: %q of the key: %q is not an array", existingValue.String(), key), p.scanner.Line, p.scanner.Pos().Column)
 		}
-		value, err := p.extractValue()
+		value, err := p.extractConcatenatedValue()
 		if err != nil {
 			return err
 		}
@@ -949,6 +949,33 @@ func (p *parser) checkConcatenation(lastValue Value) (Value, error) {
 	}
 
 	return nil, nil
+}
+
+// extractConcatenatedValue extracts the value that starts at the current token together with the values concatenated
+// to it on the same line, like "hello world" or "/usr/bin" in "a += hello world" and "a += /usr/bin"
+func (p *parser) extractConcatenatedValue() (Value, error) {
+	p.consumeComments()
+	line := p.scanner.Line
+
+	value, err := p.extractValue()
+	if err != nil {
+		return nil, err
+	}
+
+	for p.scanner.Line == line {
+		concatenated, err := p.checkConcatenation(value)
+		if err != nil {
+			return nil, err
+		}
+
+		if concatenated == nil {
+			break
+		}
+
+		value = concatenated
+	}
+
+	return value, nil
 }
 
 func (p *parser) extractArray() (Array, error) {
