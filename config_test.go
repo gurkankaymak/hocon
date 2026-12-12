@@ -997,6 +997,19 @@ func TestObject_String(t *testing.T) {
 		}
 	})
 
+	t.Run("render the durations so they parse back to the same durations", func(t *testing.T) {
+		assertEquals(t, Object{"a": Duration(90 * time.Minute)}.String(), "{a:90m}")
+
+		for _, duration := range []time.Duration{0, time.Minute, 90 * time.Minute, 1500 * time.Millisecond, 1500 * time.Nanosecond,
+			24 * time.Hour, -time.Minute, 123456789 * time.Nanosecond} {
+			rendered := Object{"a": Duration(duration)}.String()
+
+			reparsed, err := ParseString(rendered)
+			assertNoError(t, err)
+			assertDeepEqual(t, reparsed.Get("a"), Value(Duration(duration)))
+		}
+	})
+
 	t.Run("omit the undefined values of a config built in code", func(t *testing.T) {
 		var substitution *Substitution
 		assertEquals(t, Object{"a": nil, "b": Int(1)}.String(), "{b:1}")

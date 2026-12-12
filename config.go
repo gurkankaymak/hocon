@@ -889,8 +889,30 @@ type Duration time.Duration
 
 // Type Duration
 func (d Duration) Type() Type           { return StringType }
-func (d Duration) String() string       { return time.Duration(d).String() }
 func (d Duration) isConcatenable() bool { return true }
+
+// durationUnits are the units that Duration.String uses, from the largest one
+var durationUnits = []struct {
+	name string
+	size time.Duration
+}{{"d", 24 * time.Hour}, {"h", time.Hour}, {"m", time.Minute}, {"s", time.Second}, {"ms", time.Millisecond}, {"us", time.Microsecond}}
+
+// String returns the duration as the parser reads it back: a whole number of the largest unit that divides it, e.g.
+// "90m" for an hour and a half, which time.Duration.String gives as "1h30m0s", not a duration in hocon
+func (d Duration) String() string {
+	duration := time.Duration(d)
+	if duration == 0 {
+		return "0s"
+	}
+
+	for _, unit := range durationUnits {
+		if duration%unit.size == 0 {
+			return strconv.FormatInt(int64(duration/unit.size), 10) + unit.name
+		}
+	}
+
+	return strconv.FormatInt(int64(duration), 10) + "ns"
+}
 
 type concatenation Array
 
