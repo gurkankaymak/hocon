@@ -997,6 +997,14 @@ func TestObject_String(t *testing.T) {
 		}
 	})
 
+	t.Run("omit the undefined values of a config built in code", func(t *testing.T) {
+		var substitution *Substitution
+		assertEquals(t, Object{"a": nil, "b": Int(1)}.String(), "{b:1}")
+		assertEquals(t, Object{"a": substitution}.String(), "{}")
+		assertEquals(t, Array{nil, Int(1), substitution, Int(2)}.String(), "[1,2]")
+		assertEquals(t, (&Config{}).String(), "{}")
+	})
+
 	t.Run("quote only the strings and keys that are not letters, digits and '-' or that the parser reads as other values", func(t *testing.T) {
 		assertEquals(t, Object{"a": String("a-b")}.String(), "{a:a-b}")
 		assertEquals(t, Object{"a.b": Array{String("123"), String("true"), String("x y")}}.String(), `{"a.b":["123","true","x y"]}`)

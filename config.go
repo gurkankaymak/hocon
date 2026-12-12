@@ -35,7 +35,13 @@ type Config struct {
 }
 
 // String method returns the string representation of the Config object
-func (c *Config) String() string { return c.root.String() }
+func (c *Config) String() string {
+	if c.root == nil { // a config built in code without a root, which has no values, e.g. &Config{}
+		return Object{}.String()
+	}
+
+	return c.root.String()
+}
 
 // GetRoot method returns the root value of the configuration
 func (c *Config) GetRoot() Value {
@@ -570,29 +576,35 @@ type Object map[string]Value
 func (o Object) Type() Type           { return ObjectType }
 func (o Object) isConcatenable() bool { return false }
 
-// String method returns the string representation of the Object
+// String method returns the string representation of the Object, without the undefined values
 func (o Object) String() string {
 	var builder strings.Builder
 
-	itemsSize := len(o)
-	i := 1
-
 	builder.WriteString(objectStartToken)
 
+	separator := ""
 	for key, value := range o {
+		if isUndefinedValue(value) {
+			continue
+		}
+
+		builder.WriteString(separator)
 		builder.WriteString(renderString(key))
 		builder.WriteString(colonToken)
 		builder.WriteString(value.String())
 
-		if i < itemsSize {
-			builder.WriteString(", ")
-		}
-		i++
+		separator = ", "
 	}
 
 	builder.WriteString(objectEndToken)
 
 	return builder.String()
+}
+
+// isUndefinedValue reports whether the given value of a config built in code is undefined: nil, or a nil substitution,
+// which the resolution omits like an unresolved optional substitution
+func isUndefinedValue(value Value) bool {
+	return value == nil || value == (*Substitution)(nil)
 }
 
 // ToConfig method converts object to *Config
@@ -730,20 +742,22 @@ type Array []Value
 func (a Array) Type() Type           { return ArrayType }
 func (a Array) isConcatenable() bool { return false }
 
-// String method returns the string representation of the Array
+// String method returns the string representation of the Array, without the undefined values
 func (a Array) String() string {
-	if len(a) == 0 {
-		return "[]"
-	}
-
 	var builder strings.Builder
 
 	builder.WriteString(arrayStartToken)
-	builder.WriteString(a[0].String())
 
-	for _, value := range a[1:] {
-		builder.WriteString(commaToken)
+	separator := ""
+	for _, value := range a {
+		if isUndefinedValue(value) {
+			continue
+		}
+
+		builder.WriteString(separator)
 		builder.WriteString(value.String())
+
+		separator = commaToken
 	}
 
 	builder.WriteString(arrayEndToken)
@@ -905,7 +919,9 @@ func (c concatenation) String() string {
 	var builder strings.Builder
 
 	for _, value := range c {
-		builder.WriteString(value.String())
+		if !isUndefinedValue(value) {
+			builder.WriteString(value.String())
+		}
 	}
 
 	return builder.String()
