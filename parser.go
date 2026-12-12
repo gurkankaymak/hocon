@@ -624,10 +624,6 @@ func kindOf(root Object, value Value, visitedPaths map[string]bool) (valueKind, 
 		kind := undefinedValue
 
 		for _, element := range v {
-			if element == String("") { // empty strings do not contribute to a concatenation
-				continue
-			}
-
 			elementKind, err := kindOf(root, element, visitedPaths)
 			if err != nil || elementKind == objectValue {
 				return elementKind, err
@@ -707,15 +703,16 @@ func substitutionTarget(root Object, substitution *Substitution, visitedPaths ma
 }
 
 // isUndefined reports whether normalize removes the given resolved value: an unresolved optional
-// substitution (nil) or a concatenation made only of such values and empty strings, e.g. the value
-// of b in "b = ${?x}${?y}" or in "b = ${?x}\nb = ${?y}" when neither x nor y is defined
+// substitution (nil) or a concatenation made only of such values, e.g. the value of b in
+// "b = ${?x}${?y}" or in "b = ${?x}\nb = ${?y}" when neither x nor y is defined, while an empty
+// string is a value, e.g. b in "b = ""${?x}" is "" as in the Lightbend config library
 func isUndefined(value Value) bool {
 	switch v := value.(type) {
 	case nil:
 		return true
 	case concatenation:
 		for _, element := range v {
-			if element != String("") && !isUndefined(element) {
+			if !isUndefined(element) {
 				return false
 			}
 		}
@@ -817,7 +814,7 @@ func (n normalization) normalizeValue(value Value) (Value, error) {
 				return nil, err
 			}
 
-			if resolved == nil || resolved == String("") { // empty strings do not contribute to a concatenation
+			if resolved == nil {
 				continue
 			}
 
@@ -1441,11 +1438,17 @@ func concatenate(lastValue Value, whitespaces string, value Value) Value {
 		}
 	}
 
-	if isConcatenation {
-		return append(lastConcatenation, String(whitespaces), value)
+	if !isConcatenation {
+		lastConcatenation = concatenation{lastValue}
 	}
 
-	return concatenation{lastValue, String(whitespaces), value}
+	// adjacent values have nothing between them, so an empty string in a concatenation is always a value, which
+	// makes it defined even if its other parts are undefined optional substitutions, e.g. b in "b = ""${?x}" is ""
+	if whitespaces != "" {
+		lastConcatenation = append(lastConcatenation, String(whitespaces))
+	}
+
+	return append(lastConcatenation, value)
 }
 
 func (p *parser) extractArray() (Array, error) {

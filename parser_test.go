@@ -759,9 +759,7 @@ func TestExtractObject(t *testing.T) {
 			"y": String("b"),
 			"arr": Array{concatenation{
 				&Substitution{path: "x", optional: false},
-				String(""),
 				String("."),
-				String(""),
 				&Substitution{path: "y", optional: false},
 			}},
 		}
@@ -1179,6 +1177,24 @@ func TestOmitUnresolvedOptionalSubstitutions(t *testing.T) {
 		got, err := ParseString("a = abc${?c}")
 		assertNoError(t, err)
 		assertDeepEqual(t, got, &Config{Object{"a": String("abc")}})
+	})
+
+	t.Run("keep an empty string concatenated with an unresolved optional substitution", func(t *testing.T) {
+		got, err := ParseString("a = \"\"${?nonExisting}\nb = ${?nonExisting}\"\"\nc = ${a}\nd = [1, \"\"${?nonExisting}]")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": String(""), "b": String(""), "c": String(""), "d": Array{Int(1), String("")}}})
+	})
+
+	t.Run("keep a concatenation of empty strings", func(t *testing.T) {
+		got, err := ParseString("a = \"\"\nb = ${a}${a}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": String(""), "b": String("")}})
+	})
+
+	t.Run("override the previous value with an empty string concatenated with an unresolved optional substitution", func(t *testing.T) {
+		got, err := ParseString("a = 1\na = \"\"${?nonExisting}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": String("")}})
 	})
 
 	t.Run("keep the previous value if the field is overridden with an unresolved optional substitution", func(t *testing.T) {
