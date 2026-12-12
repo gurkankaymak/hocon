@@ -1399,17 +1399,34 @@ func TestSelfReferentialSubstitutions(t *testing.T) {
 		assertDeepEqual(t, got, &Config{Object{"p": Array{String("b")}}})
 	})
 
-	t.Run("resolve a self-reference without a previous value to the environment variable", func(t *testing.T) {
+	t.Run("not resolve an optional self-reference without a previous value to the environment variable", func(t *testing.T) {
+		t.Setenv("TEST_SELF_REFERENCE", "env")
+		got, err := ParseString("TEST_SELF_REFERENCE = ${?TEST_SELF_REFERENCE}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{}})
+
+		got, err = ParseString("TEST_SELF_REFERENCE = ${?TEST_SELF_REFERENCE}x")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"TEST_SELF_REFERENCE": String("x")}})
+	})
+
+	t.Run("return an error for a required self-reference without a previous value even if the environment variable is set", func(t *testing.T) {
 		t.Setenv("TEST_SELF_REFERENCE", "env")
 		got, err := ParseString("TEST_SELF_REFERENCE = ${TEST_SELF_REFERENCE}")
-		assertNoError(t, err)
-		assertDeepEqual(t, got, &Config{Object{"TEST_SELF_REFERENCE": String("env")}})
+		assertError(t, err, errors.New("detected substitution cycle: ${TEST_SELF_REFERENCE}"))
+		assertNil(t, got)
 	})
 
 	t.Run("return an error for a required self-reference without a previous value", func(t *testing.T) {
 		got, err := ParseString("c = ${c}")
-		assertError(t, err, errors.New("could not resolve substitution: ${c} to a value"))
+		assertError(t, err, errors.New("detected substitution cycle: ${c}"))
 		assertNil(t, got)
+	})
+
+	t.Run("resolve a self-reference in an included file to the value of the including file", func(t *testing.T) {
+		got, err := ParseResource("testdata/self-reference.conf")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": String("1 2")}})
 	})
 
 	// the fields are resolved in the random order of the map iteration, so the inputs are parsed repeatedly

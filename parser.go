@@ -388,29 +388,23 @@ func isObjectValue(value Value) bool {
 }
 
 func processSubstitutionType(root Object, substitution *Substitution, visitedPaths map[string]bool) (Value, error) {
-	var foundValue Value
+	marked, err := visit(root, visitedPaths, substitution)
+	if err != nil {
+		return nil, err
+	}
 
-	// a self-referential substitution without a previous value is not looked up in the configuration, as it would find itself
-	if !substitution.selfReferential {
-		// marked before the lookup too, as it follows the values the path goes through
-		marked, err := visit(root, visitedPaths, substitution)
-		if err != nil {
-			return nil, err
-		}
+	foundValue, err := lookupPath(root, root, strings.Split(substitution.path, dotToken), visitedPaths)
+	if err == nil && foundValue != nil {
+		err = processSubstitution(root, foundValue, visitedPaths, func(v Value) { foundValue = v })
+	}
 
-		foundValue, err = lookupPath(root, root, strings.Split(substitution.path, dotToken), visitedPaths)
-		if err == nil && foundValue != nil {
-			err = processSubstitution(root, foundValue, visitedPaths, func(v Value) { foundValue = v })
-		}
+	if marked {
+		delete(visitedPaths, substitution.path)
+	}
 
-		if marked {
-			delete(visitedPaths, substitution.path)
-		}
-
-		if err != nil {
-			// nil for an optional substitution that is part of a cycle, which is undefined
-			return nil, handleCycle(substitution, err)
-		}
+	if err != nil {
+		// nil for an optional substitution that is part of a cycle, which is undefined
+		return nil, handleCycle(substitution, err)
 	}
 
 	if !isUndefined(foundValue) {
@@ -1321,20 +1315,16 @@ func (p *parser) enterField(key string) (restore func()) {
 }
 
 // lookBackSelfReferences replaces a self-referential substitution in the value of the field with the given path, like
-// ${?a} in "a = ${?a} [3]", with the previous value of the field as the hocon spec requires. Without a previous value it
-// is marked to skip the configuration, so it resolves to an environment variable or to undefined. Each part of a
+// ${?a} in "a = ${?a} [3]", with the previous value of the field as the hocon spec requires. Without a previous value in
+// the parsed text it is kept as it is, the resolution resolves it to a previous value that a fallback config or the
+// including file provides, otherwise an optional one is undefined and a required one is an error. Each part of a
 // concatenation is passed on its own, as the parts are concatenated after they are extracted
 func lookBackSelfReferences(value Value, path string, previous Value) Value {
-	v, ok := value.(*Substitution)
-	if !ok || v.path != path {
-		return value
-	}
-
-	if previous != nil {
+	if v, ok := value.(*Substitution); ok && v.path == path && previous != nil {
 		return previous
 	}
 
-	return &Substitution{path: v.path, optional: v.optional, selfReferential: true}
+	return value
 }
 
 func (p *parser) checkAndConcatenate(object Object, key string) (bool, error) {

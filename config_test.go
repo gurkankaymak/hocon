@@ -768,6 +768,20 @@ func TestResolve(t *testing.T) {
 		assertDeepEqual(t, got, &Config{Object{"defaults": Object{"a": Int(1)}, "x": Object{"a": Int(1), "k": Int(1)}}})
 	})
 
+	t.Run("resolve the self-references of the current config to the values of the fallback config", func(t *testing.T) {
+		mainConfig, err := ParseStringUnresolved("path = ${path}\":/x\"\na = ${?a} [2]\no = ${o} { y = 2 }")
+		assertNoError(t, err)
+		fallbackConfig, err := ParseStringUnresolved("path = \"/usr\"\na = [1]\no = { x = 1 }")
+		assertNoError(t, err)
+		got, err := mainConfig.WithFallback(fallbackConfig).Resolve()
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"path": String("/usr:/x"),
+			"a":    Array{Int(1), Int(2)},
+			"o":    Object{"x": Int(1), "y": Int(2)},
+		}})
+	})
+
 	t.Run("return an error if a required substitution cannot be resolved", func(t *testing.T) {
 		config, err := ParseStringUnresolved("a = ${nonExisting}")
 		assertNoError(t, err)
