@@ -116,7 +116,13 @@ func (p *parser) parse() (*Config, error) {
 		return nil, err
 	}
 
-	return config.Resolve()
+	if root, ok := config.root.(Object); ok {
+		if err := resolveSubstitutions(root); err != nil {
+			return nil, err
+		}
+	}
+
+	return config, nil
 }
 
 func (p *parser) parseUnresolved() (*Config, error) {

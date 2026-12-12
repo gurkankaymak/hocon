@@ -790,6 +790,26 @@ func TestResolve(t *testing.T) {
 		assertNil(t, got)
 	})
 
+	t.Run("leave the config unchanged if the resolution fails, so that it can be resolved again", func(t *testing.T) {
+		config, err := ParseStringUnresolved("a = [${?TEST_RETRY_OPTIONAL}, ${TEST_RETRY_REQUIRED}]")
+		assertNoError(t, err)
+
+		got, err := config.Resolve()
+		assertError(t, err, errors.New("could not resolve substitution: ${TEST_RETRY_REQUIRED} to a value"))
+		assertNil(t, got)
+		assertDeepEqual(t, config, &Config{Object{"a": Array{
+			&Substitution{path: "TEST_RETRY_OPTIONAL", optional: true},
+			&Substitution{path: "TEST_RETRY_REQUIRED", optional: false},
+		}}})
+		assertEquals(t, config.String(), "{a:[${?TEST_RETRY_OPTIONAL},${TEST_RETRY_REQUIRED}]}")
+
+		t.Setenv("TEST_RETRY_OPTIONAL", "5")
+		t.Setenv("TEST_RETRY_REQUIRED", "6")
+		got, err = config.Resolve()
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": Array{String("5"), String("6")}}})
+	})
+
 	t.Run("omit the fields with unresolved optional substitutions", func(t *testing.T) {
 		config, err := ParseStringUnresolved("a = 1\nb = ${?nonExisting}")
 		assertNoError(t, err)

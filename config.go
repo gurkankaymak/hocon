@@ -436,11 +436,13 @@ func (c *Config) WithFallback(fallback *Config) *Config {
 	return c
 }
 
-// Resolve method resolves the substitutions in the configuration tree in place, as the
-// hocon spec defines: substitutions are looked up in the configuration itself, then in the
-// environment variables, unresolved optional substitutions (${?path}) are omitted and
-// string value concatenations are flattened. It returns the config itself on success and
-// an error if a required substitution cannot be resolved to any value.
+// Resolve method resolves the substitutions in the configuration tree, as the hocon spec
+// defines: substitutions are looked up in the configuration itself, then in the environment
+// variables, unresolved optional substitutions (${?path}) are omitted and string value
+// concatenations are flattened. On success it replaces the tree of the config with the
+// resolved one and returns the config itself. It returns an error if a required substitution
+// cannot be resolved to any value, the config is left unchanged then, so that it can be
+// resolved again, e.g. after setting a missing environment variable.
 //
 // The Parse* functions already return resolved configs, Resolve is meant to be used with
 // the ParseStringUnresolved and ParseResourceUnresolved functions, e.g. to resolve
@@ -450,11 +452,18 @@ func (c *Config) WithFallback(fallback *Config) *Config {
 //	...
 //	config, err = config.WithFallback(fallbackConfig).Resolve()
 func (c *Config) Resolve() (*Config, error) {
-	if root, ok := c.root.(Object); ok {
-		if err := resolveSubstitutions(root); err != nil {
-			return nil, err
-		}
+	root, ok := c.root.(Object)
+	if !ok {
+		return c, nil
 	}
+
+	// the resolution modifies the tree it resolves, so a copy is resolved for a failure to leave the config unchanged
+	resolved := root.copy()
+	if err := resolveSubstitutions(resolved); err != nil {
+		return nil, err
+	}
+
+	c.root = resolved
 
 	return c, nil
 }
