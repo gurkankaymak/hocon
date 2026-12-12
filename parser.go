@@ -41,7 +41,8 @@ type parser struct {
 	filepath                string
 	rootDir                 string   // directory of the top-level parsed file, the classpath() includes are resolved against it
 	lastDurationText        string   // the text of the last Duration extracted, which a concatenation uses
-	path                    []string // the keys of the field whose value is being parsed (see selfReference)
+	path                    []string // the keys of the field whose value is being parsed
+	includePrefix           []string // the path of the object that the parsed file is included in
 }
 
 func newParser(src io.Reader) *parser {
@@ -465,7 +466,12 @@ func processSubstitutionType(root Object, substitution *Substitution, r *resolut
 		return foundValue, nil
 	}
 	// the path is not defined, or its value is itself an unresolved optional substitution or a concatenation
-	// of only such substitutions, fall back to the environment variable
+	// of only such substitutions, fall back to the path from the root of the config for a substitution of a file
+	// included in an object (see Substitution.prefix), then to the environment variable
+
+	if substitution.prefix > 0 {
+		return processSubstitutionType(root, substitution.unprefixed(), r)
+	}
 
 	if env, ok := os.LookupEnv(strings.Join(substitution.pathKeys(), dotToken)); ok {
 		return String(env), nil
@@ -751,6 +757,14 @@ func substitutionTarget(root Object, substitution *Substitution, visitedPaths ma
 	kind, err := kindOf(root, target, visitedPaths)
 	if err != nil || kind != undefinedValue {
 		return target, kind, err
+	}
+
+	if substitution.prefix > 0 {
+		// the target is the substitution with the path from the root of the config (see Substitution.prefix)
+		unprefixed := substitution.unprefixed()
+		kind, err := kindOf(root, unprefixed, visitedPaths)
+
+		return unprefixed, kind, err
 	}
 
 	if env, ok := os.LookupEnv(strings.Join(substitution.pathKeys(), dotToken)); ok {
@@ -1295,23 +1309,7 @@ func (m merges) value(existing, new Value) Value {
 // selfReference returns the optional substitution of the field whose value is being parsed, e.g. ${?a.b} for the value
 // of b in "a { b += 1 }", which refers to the earlier value of the field
 func (p *parser) selfReference() *Substitution {
-	keys := append([]string(nil), p.path...)
-	quoted := make([]string, len(keys))
-	needsKeys := false
-
-	for i, key := range keys {
-		quoted[i] = key
-		if key == "" || strings.Contains(key, dotToken) {
-			quoted[i], needsKeys = strconv.Quote(key), true
-		}
-	}
-
-	substitution := &Substitution{path: strings.Join(quoted, dotToken), optional: true}
-	if needsKeys {
-		substitution.keys = keys // the path cannot be split at the periods (see Substitution)
-	}
-
-	return substitution
+	return substitutionOf(p.path, true)
 }
 
 func (p *parser) validateIncludeValue() (*include, error) {
@@ -1440,6 +1438,9 @@ func (p *parser) parseIncludedFile(includePath string) (includedObject Object, e
 
 	includeParser := newFileParser(file)
 	includeParser.rootDir = p.rootDir
+	// the included object is the value of the object being parsed, at its path
+	includeParser.includePrefix = append([]string(nil), p.path...)
+	includeParser.path = append([]string(nil), p.path...)
 	includeParser.advance()
 
 	if includeParser.scanner.TokenText() == arrayStartToken {
@@ -1952,13 +1953,20 @@ func (p *parser) extractSubstitution() (*Substitution, error) {
 		return nil, invalidSubstitutionError("missing closing parenthesis", p.scanner.Line, p.scanner.Column)
 	}
 
-	if !quoted {
-		return &Substitution{path: pathBuilder.String(), optional: optional}, nil
+	substitution := &Substitution{path: pathBuilder.String(), optional: optional}
+	if quoted {
+		substitution.keys = append(keys, key.String())
 	}
 
-	keys = append(keys, key.String())
+	if len(p.includePrefix) == 0 {
+		return substitution, nil
+	}
 
-	return &Substitution{path: pathBuilder.String(), optional: optional, keys: keys}, nil
+	// a file included in an object refers to that object first, so the path of the object prefixes the path
+	prefixed := substitutionOf(append(append([]string(nil), p.includePrefix...), substitution.pathKeys()...), optional)
+	prefixed.prefix = len(p.includePrefix)
+
+	return prefixed, nil
 }
 
 func (p *parser) consumeComment() {

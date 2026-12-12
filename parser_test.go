@@ -2361,6 +2361,30 @@ func TestPlusEquals(t *testing.T) {
 	})
 }
 
+func TestSubstitutionsOfFilesIncludedInObjects(t *testing.T) {
+	t.Run("resolve the substitutions of the included file in the object it is included in, then from the root", func(t *testing.T) {
+		got, err := ParseResource("testdata/include-in-object.conf")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"z": Int(5),
+			"a": Object{
+				"x": Int(42),
+				"y": Int(42),
+				"w": Int(5),
+				"b": String("1 2"),
+				"l": Array{Int(0), Int(1)},
+				"n": Object{"u": Int(1), "v": Int(1)},
+			},
+		}})
+	})
+
+	t.Run("return an error if a substitution of the included file refers to its own field, which is in the object", func(t *testing.T) {
+		got, err := ParseString("z = 5\na { include \"testdata/include-in-object-cycle.conf\" }")
+		assertError(t, err, errors.New("detected substitution cycle: ${a.z}"))
+		assertNil(t, got)
+	})
+}
+
 func TestValidateIncludeValue(t *testing.T) {
 	t.Run("return error if the include value starts with 'file' but opening parenthesis is missing", func(t *testing.T) {
 		parser := newParser(strings.NewReader("include file[abc.conf]"))

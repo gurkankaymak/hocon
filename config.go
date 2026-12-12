@@ -779,6 +779,34 @@ type Substitution struct {
 	// the keys of the path if it has a quoted part, which can contain periods, e.g. a and b.c for ${a."b.c"},
 	// a path without one is split at the periods
 	keys []string
+	// the number of keys at the start of the path that an include inside an object adds to the path of a substitution
+	// of the included file: it refers to that object first, then to the root of the config
+	prefix int
+}
+
+// substitutionOf returns the substitution with the given keys, its path quotes the keys that contain periods
+func substitutionOf(keys []string, optional bool) *Substitution {
+	quoted := make([]string, len(keys))
+	needsKeys := false
+
+	for i, key := range keys {
+		quoted[i] = key
+		if key == "" || strings.Contains(key, dotToken) {
+			quoted[i], needsKeys = strconv.Quote(key), true
+		}
+	}
+
+	substitution := &Substitution{path: strings.Join(quoted, dotToken), optional: optional}
+	if needsKeys {
+		substitution.keys = append([]string(nil), keys...) // the path cannot be split at the periods
+	}
+
+	return substitution
+}
+
+// unprefixed returns the substitution with the path that the included file has
+func (s *Substitution) unprefixed() *Substitution {
+	return substitutionOf(s.pathKeys()[s.prefix:], s.optional)
 }
 
 // Type Substitution
