@@ -40,6 +40,7 @@ type parser struct {
 	lastConsumedWhitespaces string // used in concatenation not to lose whitespaces between values
 	filepath                string
 	rootDir                 string // directory of the top-level parsed file, the classpath() includes are resolved against it
+	lastDurationText        string // the text of the last Duration extracted, which a concatenation uses
 }
 
 func newParser(src io.Reader) *parser {
@@ -1405,6 +1406,8 @@ func (p *parser) checkAndConcatenate(object Object, key string) (bool, error) {
 			return false, err
 		}
 
+		value = p.concatenated(value)
+
 		if withAlternative, ok := lastValue.(*valueWithAlternative); ok {
 			// the key is defined again on this line, the rest of the line belongs to the new value
 			withAlternative.alternative = concatenate(withAlternative.alternative, lastConsumedWhitespaces, value)
@@ -1420,6 +1423,7 @@ func (p *parser) checkAndConcatenate(object Object, key string) (bool, error) {
 
 func (p *parser) checkConcatenation(lastValue Value) (Value, error) {
 	if p.canConcatenate(lastValue, p.scanner.TokenText(), p.scanner.Peek()) {
+		lastValue = p.concatenated(lastValue) // before the next value is extracted, which can be a duration too
 		lastConsumedWhitespaces := p.lastConsumedWhitespaces
 
 		value, err := p.extractValue()
@@ -1427,10 +1431,29 @@ func (p *parser) checkConcatenation(lastValue Value) (Value, error) {
 			return nil, err
 		}
 
-		return concatenate(lastValue, lastConsumedWhitespaces, value), nil
+		return concatenate(lastValue, lastConsumedWhitespaces, p.concatenated(value)), nil
 	}
 
 	return nil, nil
+}
+
+// withDurationText keeps the given text, the text of the given value, if the value is a duration (see concatenated)
+func (p *parser) withDurationText(value Value, text string) Value {
+	if _, ok := value.(Duration); ok {
+		p.lastDurationText = text
+	}
+
+	return value
+}
+
+// concatenated returns the given value, which has just been extracted, as a part of a concatenation: a duration is the
+// string of its text, e.g. "a = 1m x" is "1m x", while the text of the duration itself (time.Duration.String) would make it "1m0s x"
+func (p *parser) concatenated(value Value) Value {
+	if _, ok := value.(Duration); ok {
+		return String(p.lastDurationText)
+	}
+
+	return value
 }
 
 // concatenate appends the given value, with the whitespaces before it, to the last value or to its concatenation. An
@@ -1582,7 +1605,7 @@ func (p *parser) extractValue() (Value, error) {
 				return nil, invalidValueError(fmt.Sprintf("unknown value: %q", glued), p.scanner.Line, p.scanner.Column)
 			}
 			p.advance()
-			return numberLedValue(glued), nil
+			return p.withDurationText(numberLedValue(glued), glued), nil
 		}
 
 		value, err := strconv.Atoi(token)
@@ -1596,8 +1619,9 @@ func (p *parser) extractValue() (Value, error) {
 
 		durationUnit := p.extractDurationUnit()
 		if durationUnit != 0 {
+			text := token + p.lastConsumedWhitespaces + p.scanner.TokenText()
 			p.advance()
-			return Duration(time.Duration(value) * durationUnit), nil
+			return p.withDurationText(Duration(time.Duration(value)*durationUnit), text), nil
 		}
 
 		return Int(value), nil
@@ -1607,7 +1631,7 @@ func (p *parser) extractValue() (Value, error) {
 				return nil, invalidValueError(fmt.Sprintf("unknown value: %q", glued), p.scanner.Line, p.scanner.Column)
 			}
 			p.advance()
-			return numberLedValue(glued), nil
+			return p.withDurationText(numberLedValue(glued), glued), nil
 		}
 
 		value, err := strconv.ParseFloat(token, 64)
@@ -1622,8 +1646,9 @@ func (p *parser) extractValue() (Value, error) {
 
 		durationUnit := p.extractDurationUnit()
 		if durationUnit != 0 {
+			text := token + p.lastConsumedWhitespaces + p.scanner.TokenText()
 			p.advance()
-			return Duration(time.Duration(value * float64(durationUnit))), nil
+			return p.withDurationText(Duration(time.Duration(value*float64(durationUnit))), text), nil
 		}
 
 		return Float64(value), nil

@@ -2192,6 +2192,19 @@ func TestConcatenations(t *testing.T) {
 		assertDeepEqual(t, got, &Config{Object{"a": Object{"b": Int(1), "c": Int(2), "d": Int(3)}}})
 	})
 
+	t.Run("concatenate a duration as a string with its text", func(t *testing.T) {
+		got, err := ParseString("b = 1\na = 1m x\nc = x 1.5 hours\nd = [10s ${b}]\ne = ${?nonExisting}2d\nf = 10s")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"b": Int(1),
+			"a": String("1m x"),
+			"c": String("x 1.5 hours"),
+			"d": Array{String("10s 1")},
+			"e": String("2d"),
+			"f": Duration(10 * time.Second),
+		}})
+	})
+
 	t.Run("concatenate the arrays with a substitution in the middle", func(t *testing.T) {
 		got, err := ParseString("x : [2, 3]\na : [1] ${x} [4]")
 		assertNoError(t, err)
@@ -3150,9 +3163,9 @@ func TestCheckAndConcatenate(t *testing.T) {
 	})
 
 	t.Run("return false if the value with the given is not concatenable", func(t *testing.T) {
-		parser := newParser(strings.NewReader("a:1s bb"))
+		parser := newParser(strings.NewReader("a:[1] bb"))
 		advanceScanner(t, parser, "bb")
-		got, err := parser.checkAndConcatenate(Object{"a": Duration(1)}, "a")
+		got, err := parser.checkAndConcatenate(Object{"a": Array{Int(1)}}, "a")
 		assertNoError(t, err)
 		assertEquals(t, got, false)
 	})
