@@ -1642,14 +1642,18 @@ func (p *parser) extractValue() (Value, error) {
 	if token == "-" && p.scanner.Peek() >= '0' && p.scanner.Peek() <= '9' {
 		p.advance()
 		token += p.scanner.TokenText()
-		if strings.ContainsAny(token, "_xXoObB") {
-			token = p.glueAdjacent(token)
-			if !isUnquotedString(token) {
-				return nil, invalidValueError(fmt.Sprintf("unknown value: %q", token), p.scanner.Line, p.scanner.Column)
-			}
-			p.advance()
-			return String(token), nil
+	}
+
+	// the scanner also accepts Go numbers like "0x10" or "1_000", they are not numbers
+	// in HOCON but unquoted strings
+	isNumber := p.currentRune == scanner.Int || p.currentRune == scanner.Float
+	if isNumber && strings.ContainsAny(token, "_xXoObB") {
+		token = p.glueAdjacent(token)
+		if !isUnquotedString(token) {
+			return nil, invalidValueError(fmt.Sprintf("unknown value: %q", token), p.scanner.Line, p.scanner.Column)
 		}
+		p.advance()
+		return String(token), nil
 	}
 
 	switch p.currentRune {
@@ -1664,11 +1668,9 @@ func (p *parser) extractValue() (Value, error) {
 
 		value, err := strconv.Atoi(token)
 		if err != nil {
-			if strings.HasPrefix(token, "-") {
-				p.advance()
-				return String(token), nil
-			}
-			return nil, err
+			// the integer is too large
+			p.advance()
+			return String(token), nil
 		}
 
 		durationUnit := p.extractDurationUnit()
