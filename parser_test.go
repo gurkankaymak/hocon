@@ -68,6 +68,28 @@ func TestParseNegativeValues(t *testing.T) {
 	}
 }
 
+func TestParseNumberLikeTexts(t *testing.T) {
+	maxInt := strconv.Itoa(int(^uint(0) >> 1))
+	for _, text := range []string{
+		"0x10", "0XfF", "0xfg", "0x", "0b10", "0b12", "0o17", "0o9",
+		"1_000", "1__0", "1_0s", "1.2_3", "0x1.2p3", "0x1p4", maxInt + "0",
+	} {
+		t.Run(text, func(t *testing.T) {
+			for input, want := range map[string]*Config{
+				"a=" + text + "\nb=1":  {Object{"a": String(text), "b": Int(1)}},
+				"a=[" + text + ",1]":   {Object{"a": Array{String(text), Int(1)}}},
+				"[" + text + "]":       {Array{String(text)}},
+				"a=" + text + " foo":   {Object{"a": String(text + " foo")}},
+				"a=foo " + text + "\n": {Object{"a": String("foo " + text)}},
+			} {
+				got, err := ParseString(input)
+				assertNoError(t, err)
+				assertDeepEqual(t, got, want)
+			}
+		})
+	}
+}
+
 func TestParseNegativeIntegerSlice(t *testing.T) {
 	config, err := ParseString("values=[-1,0,2,-3]")
 	assertNoError(t, err)
