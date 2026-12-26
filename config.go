@@ -914,6 +914,15 @@ func (d Duration) String() string {
 	return strconv.FormatInt(int64(duration), 10) + "ns"
 }
 
+// literal is a number or boolean in a concatenation that is written differently from what its String method returns,
+// e.g. 1.10, 1e3, 007 or on: the concatenation uses its text
+type literal struct {
+	Value
+	text string
+}
+
+func (l literal) String() string { return l.text }
+
 type concatenation Array
 
 func (c concatenation) Type() Type           { return ConcatenationType }

@@ -40,7 +40,7 @@ type parser struct {
 	lastConsumedWhitespaces string // used in concatenation not to lose whitespaces between values
 	filepath                string
 	rootDir                 string   // directory of the top-level parsed file, the classpath() includes are resolved against it
-	lastDurationText        string   // the text of the last Duration extracted, which a concatenation uses
+	lastText                string   // the text of the last number, boolean or duration extracted, which a concatenation uses
 	path                    []string // the keys of the field whose value is being parsed
 	includePrefix           []string // the path of the object that the parsed file is included in
 }
@@ -901,6 +901,10 @@ func (n normalization) normalizeValue(value Value) (Value, error) {
 		case len(result) == 0:
 			return nil, nil
 		case len(result) == 1:
+			if single, ok := result[0].(literal); ok {
+				return single.Value, nil // the other parts are undefined, e.g. "a = 1.10${?nonExisting}"
+			}
+
 			return result[0], nil
 		case result.containsObject():
 			return mergeConcatenatedObjects(result)
@@ -971,7 +975,7 @@ func flattenStrings(concat concatenation) Value {
 
 	for _, element := range concat {
 		switch element.(type) {
-		case String, Int, Float32, Float64, Boolean, Duration, Null:
+		case String, Int, Float32, Float64, Boolean, Duration, Null, literal:
 			builder.WriteString(rawString(element))
 		default:
 			return concat
@@ -1491,20 +1495,23 @@ func (p *parser) checkConcatenation(lastValue Value) (Value, error) {
 	return nil, nil
 }
 
-// withDurationText keeps the given text, the text of the given value, if the value is a duration (see concatenated)
-func (p *parser) withDurationText(value Value, text string) Value {
-	if _, ok := value.(Duration); ok {
-		p.lastDurationText = text
-	}
-
+// withText keeps the text of the given value, a number, boolean or duration that has just been extracted (see concatenated)
+func (p *parser) withText(value Value, text string) Value {
+	p.lastText = text
 	return value
 }
 
-// concatenated returns the given value, which has just been extracted, as a part of a concatenation: a duration is the
-// string of its text, e.g. "a = 1m x" is "1m x", while the text of the duration itself (time.Duration.String) would make it "1m0s x"
+// concatenated returns the given value, which has just been extracted, as a part of a concatenation, which uses the text
+// of the value as it is written: "a = 1.10 x", "a = on x" and "a = 1m x" are "1.10 x", "on x" and "1m x", while the
+// values themselves are 1.1, true and 1m0s
 func (p *parser) concatenated(value Value) Value {
-	if _, ok := value.(Duration); ok {
-		return String(p.lastDurationText)
+	switch value.(type) {
+	case Duration:
+		return String(p.lastText)
+	case Int, Float64, Boolean:
+		if p.lastText != value.String() {
+			return literal{Value: value, text: p.lastText}
+		}
 	}
 
 	return value
@@ -1659,7 +1666,7 @@ func (p *parser) extractValue() (Value, error) {
 				return nil, invalidValueError(fmt.Sprintf("unknown value: %q", glued), p.scanner.Line, p.scanner.Column)
 			}
 			p.advance()
-			return p.withDurationText(numberLedValue(glued), glued), nil
+			return p.withText(numberLedValue(glued), glued), nil
 		}
 
 		value, err := strconv.Atoi(token)
@@ -1675,17 +1682,17 @@ func (p *parser) extractValue() (Value, error) {
 		if durationUnit != 0 {
 			text := token + p.lastConsumedWhitespaces + p.scanner.TokenText()
 			p.advance()
-			return p.withDurationText(Duration(time.Duration(value)*durationUnit), text), nil
+			return p.withText(Duration(time.Duration(value)*durationUnit), text), nil
 		}
 
-		return Int(value), nil
+		return p.withText(Int(value), token), nil
 	case scanner.Float:
 		if glued := p.glueAdjacent(token); glued != token {
 			if strings.HasPrefix(token, "-") && !isUnquotedString(glued[len(token):]) {
 				return nil, invalidValueError(fmt.Sprintf("unknown value: %q", glued), p.scanner.Line, p.scanner.Column)
 			}
 			p.advance()
-			return p.withDurationText(numberLedValue(glued), glued), nil
+			return p.withText(numberLedValue(glued), glued), nil
 		}
 
 		value, err := strconv.ParseFloat(token, 64)
@@ -1702,10 +1709,10 @@ func (p *parser) extractValue() (Value, error) {
 		if durationUnit != 0 {
 			text := token + p.lastConsumedWhitespaces + p.scanner.TokenText()
 			p.advance()
-			return p.withDurationText(Duration(time.Duration(value*float64(durationUnit))), text), nil
+			return p.withText(Duration(time.Duration(value*float64(durationUnit))), text), nil
 		}
 
-		return Float64(value), nil
+		return p.withText(Float64(value), token), nil
 	case scanner.String:
 		if isMultiLineString(token, p.scanner.Peek()) {
 			return p.extractMultiLineString()
@@ -1728,7 +1735,7 @@ func (p *parser) extractValue() (Value, error) {
 			return null, nil
 		case isBooleanString(token):
 			p.advance()
-			return newBooleanFromString(token), nil
+			return p.withText(newBooleanFromString(token), token), nil
 		case isUnquotedString(token):
 			p.advance()
 			return String(token), nil
