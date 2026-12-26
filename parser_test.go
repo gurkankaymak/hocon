@@ -2275,6 +2275,27 @@ func TestConcatenations(t *testing.T) {
 		})
 	}
 
+	t.Run("concatenate a number or boolean that comes through a substitution with its text", func(t *testing.T) {
+		got, err := ParseString("a = 2.10\nb = on\nc = ${a}.4\nd = ${b} call\ne = ${a}\nf = ${?nonExisting}${a}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"a": Float64(2.1), "b": Boolean(true), "c": String("2.10.4"), "d": String("on call"), "e": Float64(2.1), "f": Float64(2.1),
+		}})
+	})
+
+	t.Run("concatenate the values in a root array", func(t *testing.T) {
+		got, err := ParseString("[${?nonExisting}, 1.10 x, {a = 1.10}]")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Array{String("1.10 x"), Object{"a": Float64(1.1)}}})
+	})
+
+	t.Run("get a number and a boolean of an unresolved config", func(t *testing.T) {
+		config, err := ParseStringUnresolved("a = 1.10\nb = on")
+		assertNoError(t, err)
+		assertDeepEqual(t, config.Get("a"), Float64(1.1))
+		assertDeepEqual(t, config.Get("b"), Boolean(true))
+	})
+
 	t.Run("concatenate the arrays with a substitution in the middle", func(t *testing.T) {
 		got, err := ParseString("x : [2, 3]\na : [1] ${x} [4]")
 		assertNoError(t, err)

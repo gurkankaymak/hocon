@@ -119,13 +119,25 @@ func (p *parser) parse() (*Config, error) {
 		return nil, err
 	}
 
-	if root, ok := config.root.(Object); ok {
-		if err := resolveSubstitutions(root); err != nil {
-			return nil, err
-		}
+	if config.root, err = resolveRoot(config.root); err != nil {
+		return nil, err
 	}
 
 	return config, nil
+}
+
+// resolveRoot resolves the given root, an object or an array, and returns the resolved one: the substitutions of an
+// array have no object to refer to, so only the environment variables can define them
+func resolveRoot(root Value) (Value, error) {
+	if object, ok := root.(Object); ok {
+		return object, resolveSubstitutions(object)
+	}
+
+	if err := resolveAcyclicSubstitutions(Object{}, newResolution(), root); err != nil {
+		return nil, err
+	}
+
+	return normalize(root)
 }
 
 func (p *parser) parseUnresolved() (*Config, error) {
@@ -849,7 +861,7 @@ func (n normalization) normalizeValue(value Value) (Value, error) {
 			if resolved == nil {
 				delete(v, key)
 			} else {
-				v[key] = resolved
+				v[key] = withoutText(resolved)
 			}
 		}
 
@@ -863,7 +875,7 @@ func (n normalization) normalizeValue(value Value) (Value, error) {
 				return nil, err
 			}
 
-			if v[i] = resolved; v[i] == nil {
+			if v[i] = withoutText(resolved); v[i] == nil {
 				containsNil = true
 			}
 		}
@@ -901,11 +913,7 @@ func (n normalization) normalizeValue(value Value) (Value, error) {
 		case len(result) == 0:
 			return nil, nil
 		case len(result) == 1:
-			if single, ok := result[0].(literal); ok {
-				return single.Value, nil // the other parts are undefined, e.g. "a = 1.10${?nonExisting}"
-			}
-
-			return result[0], nil
+			return result[0], nil // a literal keeps its text here, for a concatenation that this one is a part of
 		case result.containsObject():
 			return mergeConcatenatedObjects(result)
 		case result.containsArray():
@@ -1137,6 +1145,11 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 				}
 
 				value = concatenated
+			}
+
+			switch value.(type) {
+			case Int, Float64, Boolean:
+				value = p.concatenated(value) // the text is kept for the substitutions that refer to the field
 			}
 
 			if text == "+" {

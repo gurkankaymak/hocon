@@ -458,14 +458,13 @@ func (c *Config) WithFallback(fallback *Config) *Config {
 //	...
 //	config, err = config.WithFallback(fallbackConfig).Resolve()
 func (c *Config) Resolve() (*Config, error) {
-	root, ok := c.root.(Object)
-	if !ok {
+	if c.root == nil { // a config built in code without a root
 		return c, nil
 	}
 
 	// the resolution modifies the tree it resolves, so a copy is resolved for a failure to leave the config unchanged
-	resolved := root.copy()
-	if err := resolveSubstitutions(resolved); err != nil {
+	resolved, err := resolveRoot(copyValue(c.root))
+	if err != nil {
 		return nil, err
 	}
 
@@ -633,7 +632,7 @@ func (o Object) find(path string) Value {
 		object = subObject
 	}
 
-	return object[lastKey]
+	return withoutText(object[lastKey])
 }
 
 func (o Object) copy() Object {
@@ -914,14 +913,25 @@ func (d Duration) String() string {
 	return strconv.FormatInt(int64(duration), 10) + "ns"
 }
 
-// literal is a number or boolean in a concatenation that is written differently from what its String method returns,
-// e.g. 1.10, 1e3, 007 or on: the concatenation uses its text
+// literal is a number or boolean that is written differently from what its String method returns, e.g. 1.10, 1e3, 007
+// or on: a concatenation uses its text. It is a part of a concatenation or the value of a field, as a substitution in a
+// concatenation can refer to that field, e.g. "a = 2.10" and "b = ${a}.4". A resolved config does not have any literals,
+// normalize replaces them with their numbers and booleans.
 type literal struct {
 	Value
 	text string
 }
 
 func (l literal) String() string { return l.text }
+
+// withoutText returns the number or boolean of a literal, and any other value as it is
+func withoutText(value Value) Value {
+	if l, ok := value.(literal); ok {
+		return l.Value
+	}
+
+	return value
+}
 
 type concatenation Array
 
