@@ -2252,6 +2252,29 @@ func TestConcatenations(t *testing.T) {
 		}})
 	})
 
+	for _, tc := range []struct {
+		name, input string
+		want        Value
+	}{
+		{"integer", "007 x", String("007 x")},
+		{"float", "1.10 beta", String("1.10 beta")},
+		{"negative float", "-1.10 x", String("-1.10 x")},
+		{"boolean", "on call", String("on call")},
+		{"duration without a whitespace", "1.50h x", String("1.50h x")},
+		{"last part", "release 1.10", String("release 1.10")},
+		{"more than one", "0.10 0.20 no", String("0.10 0.20 no")},
+		{"in an array", "[1.10 beta, no entry]", Array{String("1.10 beta"), String("no entry")}},
+		{"undefined substitution after a whitespace", "1.0 ${?nonExisting}", String("1.0 ")},
+		{"number with only undefined substitutions", "1.10${?nonExisting}", Float64(1.1)},
+		{"boolean with only undefined substitutions", "yes${?nonExisting}", Boolean(true)},
+	} {
+		t.Run("concatenate a number or boolean with its text: "+tc.name, func(t *testing.T) {
+			got, err := ParseString("a = " + tc.input)
+			assertNoError(t, err)
+			assertDeepEqual(t, got, &Config{Object{"a": tc.want}})
+		})
+	}
+
 	t.Run("concatenate the arrays with a substitution in the middle", func(t *testing.T) {
 		got, err := ParseString("x : [2, 3]\na : [1] ${x} [4]")
 		assertNoError(t, err)
