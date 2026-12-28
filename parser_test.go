@@ -175,6 +175,33 @@ func TestParseHyphenatedNumericDottedPaths(t *testing.T) {
 	}})
 }
 
+func TestParseNumericDottedPaths(t *testing.T) {
+	config, err := ParseString("a=1.5\n10.a=7\n10.b=[2.5]\n1.2.3x y=8\n1.5e3 { 2.5+=3.5 }\n4.\"5.6\"=9\ncopy=${10.a}\nnested=${1.2.3x y}")
+	assertNoError(t, err)
+	assertDeepEqual(t, config, &Config{Object{
+		"a": Float64(1.5), "10": Object{"a": Int(7), "b": Array{Float64(2.5)}},
+		"1": Object{"2": Object{"3x y": Int(8)}, "5e3": Object{"2": Object{"5": Array{Float64(3.5)}}}},
+		"4": Object{"5.6": Int(9)}, "copy": Int(7), "nested": Int(8),
+	}})
+	assertEquals(t, config.GetInt("10.a"), 7)
+
+	for input, want := range map[string]error{
+		"10. = 1":        trailingPeriodError(1, 3),
+		"10.":            trailingPeriodError(1, 3),
+		"10.\na = 1":     trailingPeriodError(1, 3),
+		"a.b.\nc = 1":    trailingPeriodError(1, 4),
+		"a. // c\nb = 1": trailingPeriodError(1, 2),
+		"10..a = 1":      adjacentPeriodsError(1, 4),
+		"1.5":            invalidKeyValueSeparatorError("5", "", 1, 4),
+	} {
+		t.Run("return an error: "+input, func(t *testing.T) {
+			got, err := ParseString(input)
+			assertError(t, err, want)
+			assertNil(t, got)
+		})
+	}
+}
+
 func TestParseString(t *testing.T) {
 	t.Run("parse the string and return a pointer to the Config", func(t *testing.T) {
 		got, err := ParseString("{a:1}")
@@ -2332,6 +2359,7 @@ func TestConcatenatedKeys(t *testing.T) {
 		"\"\"\"a \"b\n\"\"\" c.d = 1": {"a \"b\n c": Object{"d": Int(1)}},
 		"(a) { 'b (c)' = 1 }":         {"(a)": Object{"'b (c)'": Int(1)}},
 		"@a = 1":                      {"@a": Int(1)},
+		"a.include = 1":               {"a": Object{"include": Int(1)}},
 	} {
 		t.Run(input, func(t *testing.T) {
 			got, err := ParseString(input)

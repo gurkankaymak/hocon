@@ -45,6 +45,7 @@ type parser struct {
 	lastLine                int      // the line on which the token before the current one ends
 	path                    []string // the keys of the field whose value is being parsed
 	includePrefix           []string // the path of the object that the parsed file is included in
+	keyRest                 string   // the start of the next key if the scanner read it as part of a number, e.g. "5" in "1.5 = a"
 }
 
 func newParser(src io.Reader) *parser {
@@ -1034,6 +1035,7 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 		}
 	}
 
+	isPath := parenthesisBalanced && len(isSubObject) > 0 && isSubObject[0] // the object of the key before a period
 	lastRow := 0
 
 	// the second condition processes the last token before the end of the file, e.g. a trailing key without a value
@@ -1043,7 +1045,7 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 			continue
 		}
 
-		if p.scanner.TokenText() == includeToken {
+		if p.scanner.TokenText() == includeToken && !isPath {
 			p.advance()
 
 			includedObject, err := p.parseIncludedResource()
@@ -1075,15 +1077,21 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 		p.path = append(p.path, key)
 		text := p.scanner.TokenText()
 
-		if text == dotToken {
+		if p.currentRune == scanner.Float { // extractKey returned the key before its period
+			text = dotToken
+		}
+
+		if text == dotToken && p.keyRest == "" {
+			line, column := p.scanner.Line, p.scanner.Column+len(p.scanner.TokenText())-1
 			p.advance() // skip "."
 
-			if p.scanner.TokenText() == dotToken {
+			token, peeked := p.scanner.TokenText(), p.scanner.Peek()
+			if token == dotToken {
 				return nil, adjacentPeriodsError(p.scanner.Line, p.scanner.Column)
 			}
 
-			if isSeparator(p.scanner.TokenText(), p.scanner.Peek()) {
-				return nil, trailingPeriodError(p.scanner.Line, p.scanner.Column-1)
+			if token == "" || p.scanner.Line != line || isSeparator(token, peeked) || isComment(token, peeked) {
+				return nil, trailingPeriodError(line, column)
 			}
 		}
 
@@ -1163,7 +1171,7 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 
 		p.path = p.path[:len(p.path)-1]
 
-		if parenthesisBalanced && len(isSubObject) > 0 && isSubObject[0] {
+		if isPath {
 			return object, nil
 		}
 
@@ -1210,6 +1218,13 @@ func (p *parser) extractKey() (string, error) {
 
 	if forbiddenCharacters[token] && !isAdjacentKeyRune(p.scanner.Peek()) { // "@a" is accepted
 		return "", invalidKeyError(token, p.scanner.Line, p.scanner.Column)
+	}
+
+	if p.keyRest != "" {
+		token, p.keyRest = p.keyRest, ""
+	} else if period := strings.Index(token, dotToken); p.currentRune == scanner.Float && period > 0 {
+		p.keyRest = token[period+1:]
+		return token[:period], nil
 	}
 
 	key, err := p.extractKeyPart(token)
