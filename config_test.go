@@ -3,6 +3,7 @@ package hocon
 import (
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 )
@@ -487,6 +488,18 @@ func TestGetIntSliceE(t *testing.T) {
 		assertError(t, err, errors.New("cannot parse value: c to int!"))
 		assertNil(t, got)
 	})
+
+	t.Run("convert the whole numbers that are written as floats", func(t *testing.T) {
+		config := &Config{Object{"a": Array{Float64(1), Int(2), Float32(300)}, "b": Array{Int(1), Float64(2.5)}}}
+
+		got, err := config.GetIntSliceE("a")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, []int{1, 2, 300})
+
+		got, err = config.GetIntSliceE("b")
+		assertError(t, err, errors.New("cannot parse value: 2.5 to int!"))
+		assertNil(t, got)
+	})
 }
 
 func TestGetStringSliceE(t *testing.T) {
@@ -565,15 +578,60 @@ func TestGetIntE(t *testing.T) {
 		assertError(t, err, errors.New("cannot parse value: true to int!"))
 		assertEquals(t, got, 0)
 	})
+
+	for input, want := range map[string]int{"10.0": 10, "-1e3": -1000, `"10.0"`: 10, `"2e9"`: 2000000000, "10.0${empty}": 10} {
+		t.Run("convert a whole number that is written as a float: "+input, func(t *testing.T) {
+			config, err := ParseString("empty = \"\"\na = " + input)
+			assertNoError(t, err)
+
+			got, err := config.GetIntE("a")
+			assertNoError(t, err)
+			assertEquals(t, got, want)
+		})
+	}
+
+	t.Run("convert a large whole number", func(t *testing.T) {
+		got, err := (&Config{Object{"a": Float64(math.MinInt / 2)}}).GetIntE("a")
+		assertNoError(t, err)
+		assertEquals(t, got, math.MinInt/2)
+	})
+
+	for _, value := range []Value{Float64(10.5), Float32(-0.5), Float64(-math.MinInt), Float64(-1e300)} {
+		t.Run("return an error for a float that is not a whole number or does not fit: "+value.String(), func(t *testing.T) {
+			got, err := (&Config{Object{"a": value}}).GetIntE("a")
+			assertError(t, err, cannotParseError(value, "int"))
+			assertEquals(t, got, 0)
+		})
+	}
+
+	for _, text := range []string{"10.5", "1_000", "1e30", "inf"} {
+		t.Run(fmt.Sprintf("return an error for the string %q", text), func(t *testing.T) {
+			got, err := (&Config{Object{"a": String(text)}}).GetIntE("a")
+			assertError(t, err, fmt.Errorf("strconv.Atoi: parsing %q: invalid syntax", text))
+			assertEquals(t, got, 0)
+		})
+	}
+
+	t.Run("return an error for a string with an integer that does not fit", func(t *testing.T) {
+		got, err := (&Config{Object{"a": String("-9223372036854775809")}}).GetIntE("a")
+		assertError(t, err, errors.New(`strconv.Atoi: parsing "-9223372036854775809": value out of range`))
+		assertEquals(t, got, 0)
+	})
 }
 
 func TestGetFloat32E(t *testing.T) {
-	config := &Config{Object{"a": Float32(1.5), "b": Float64(2.5), "c": String("3.5"), "d": Boolean(true)}}
+	config := &Config{Object{"a": Float32(1.5), "b": Float64(2.5), "c": String("3.5"), "d": Boolean(true), "f": Int(-4)}}
 
 	t.Run("get float32", func(t *testing.T) {
 		got, err := config.GetFloat32E("a")
 		assertNoError(t, err)
 		assertEquals(t, got, float32(1.5))
+	})
+
+	t.Run("convert the int value to float32", func(t *testing.T) {
+		got, err := config.GetFloat32E("f")
+		assertNoError(t, err)
+		assertEquals(t, got, float32(-4))
 	})
 
 	t.Run("convert the float64 value to float32", func(t *testing.T) {
@@ -602,12 +660,18 @@ func TestGetFloat32E(t *testing.T) {
 }
 
 func TestGetFloat64E(t *testing.T) {
-	config := &Config{Object{"a": Float64(1.5), "b": Float32(2.5), "c": String("3.5"), "d": Boolean(true)}}
+	config := &Config{Object{"a": Float64(1.5), "b": Float32(2.5), "c": String("3.5"), "d": Boolean(true), "f": Int(-4)}}
 
 	t.Run("get float64", func(t *testing.T) {
 		got, err := config.GetFloat64E("a")
 		assertNoError(t, err)
 		assertEquals(t, got, 1.5)
+	})
+
+	t.Run("convert the int value to float64", func(t *testing.T) {
+		got, err := config.GetFloat64E("f")
+		assertNoError(t, err)
+		assertEquals(t, got, -4.0)
 	})
 
 	t.Run("convert the float32 value to float64", func(t *testing.T) {

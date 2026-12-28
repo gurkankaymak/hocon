@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strconv"
 	"strings"
@@ -185,12 +186,12 @@ func (c *Config) GetIntSliceE(path string) ([]int, error) {
 	slice := make([]int, 0, len(arr))
 
 	for _, v := range arr {
-		intValue, ok := v.(Int)
+		intValue, ok := intOf(v)
 		if !ok {
 			return nil, cannotParseError(v, "int")
 		}
 
-		slice = append(slice, int(intValue))
+		slice = append(slice, intValue)
 	}
 
 	return slice, nil
@@ -262,18 +263,48 @@ func (c *Config) GetIntE(path string) (int, error) {
 	}
 
 	switch val := value.(type) {
-	case Int:
-		return int(val), nil
 	case String:
-		intValue, err := strconv.Atoi(string(val))
-		if err != nil {
-			return 0, err
+		return intFromString(string(val))
+	default:
+		intValue, ok := intOf(val)
+		if !ok {
+			return 0, cannotParseError(val, "int")
 		}
 
 		return intValue, nil
-	default:
-		return 0, cannotParseError(val, "int")
 	}
+}
+
+// intOf returns the value as an int if it is a whole number, also if it is written as a float, e.g. 10.0 or 1e3
+func intOf(value Value) (int, bool) {
+	switch val := value.(type) {
+	case Int:
+		return int(val), true
+	case Float32:
+		return intFromFloat(float64(val))
+	case Float64:
+		return intFromFloat(float64(val))
+	default:
+		return 0, false
+	}
+}
+
+func intFromFloat(value float64) (int, bool) {
+	return int(value), value == math.Trunc(value) && math.Abs(value) < -math.MinInt
+}
+
+func intFromString(text string) (int, error) {
+	intValue, err := strconv.Atoi(text)
+	if err == nil {
+		return intValue, nil
+	}
+
+	floatValue, floatErr := strconv.ParseFloat(text, 64)
+	if intValue, ok := intFromFloat(floatValue); ok && floatErr == nil && !strings.Contains(text, "_") {
+		return intValue, nil
+	}
+
+	return 0, err
 }
 
 // GetFloat32 method finds the value at the given path and returns it as a float32
@@ -299,6 +330,8 @@ func (c *Config) GetFloat32E(path string) (float32, error) {
 	case Float32:
 		return float32(val), nil
 	case Float64:
+		return float32(val), nil
+	case Int:
 		return float32(val), nil
 	case String:
 		floatValue, err := strconv.ParseFloat(string(val), 32)
@@ -335,6 +368,8 @@ func (c *Config) GetFloat64E(path string) (float64, error) {
 	case Float64:
 		return float64(val), nil
 	case Float32:
+		return float64(val), nil
+	case Int:
 		return float64(val), nil
 	case String:
 		floatValue, err := strconv.ParseFloat(string(val), 64)
