@@ -2230,6 +2230,23 @@ func TestUnquotedValuesAndKeysWithDots(t *testing.T) {
 		}})
 	})
 
+	for _, tc := range []struct {
+		name, input string
+		want        Object
+	}{
+		{"integer", "hours = 5 \nminutes = 30", Object{"hours": Int(5), "minutes": Int(30)}},
+		{"Windows line ending", "hours = 5\r\nminutes = 30\r\n", Object{"hours": Int(5), "minutes": Int(30)}},
+		{"negative float", "a = -1.5\t\nd { s = 1 \n}", Object{"a": Float64(-1.5), "d": Object{"s": Int(1)}}},
+		{"array", "a = [7 \nd, 5 s \nh]", Object{"a": Array{Int(7), String("d"), Duration(5 * time.Second), String("h")}}},
+		{"concatenation", "a = x 7 \ns = 1", Object{"a": String("x 7"), "s": Int(1)}},
+	} {
+		t.Run("do not read the next line as the unit of a number: "+tc.name, func(t *testing.T) {
+			got, err := ParseString(tc.input)
+			assertNoError(t, err)
+			assertDeepEqual(t, got, &Config{tc.want})
+		})
+	}
+
 	t.Run("parse the float durations with space separated units without truncating", func(t *testing.T) {
 		got, err := ParseString("a = 0.5 second")
 		assertNoError(t, err)

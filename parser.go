@@ -1800,10 +1800,9 @@ func (p *parser) extractValue() (Value, error) {
 }
 
 func (p *parser) extractDurationUnit() time.Duration {
-	nextCharacter := p.scanner.Peek()
 	p.advance()
 
-	if nextCharacter != '\n' && p.scanner.Line == p.scanner.Pos().Line {
+	if p.scanner.Line == p.lastLine {
 		return durationUnitOf(p.scanner.TokenText())
 	}
 
