@@ -3627,6 +3627,21 @@ func TestMultiLineStringFollowedByOtherTokens(t *testing.T) {
 		assertEquals(t, got.GetString("a"), "x y")
 	})
 
+	for input, want := range map[string]Object{
+		`a = foo """x"""`:                     {"a": String("foo x")},
+		"a = 1.50\"\"\"x\ny\"\"\" bar, b = 2": {"a": String("1.50x\ny bar"), "b": Int(2)},
+		`a = "" """x"""  """y"""`:             {"a": String(" x  y")},
+		`a = ${b} """x""", b = 5`:             {"a": String("5 x"), "b": Int(5)},
+		`a = [1 """x""", """y""" """z"""]`:    {"a": Array{String("1 x"), String("y z")}},
+		"a = foo\n\"\"\"x\"\"\" = 1":          {"a": String("foo"), "x": Int(1)},
+	} {
+		t.Run("concatenate the multi-line string with the value before it on the same line: "+input, func(t *testing.T) {
+			got, err := ParseString(input)
+			assertNoError(t, err)
+			assertDeepEqual(t, got, &Config{want})
+		})
+	}
+
 	t.Run("parse the multi-line strings inside an array", func(t *testing.T) {
 		got, err := ParseString("a = [\"\"\"x\"\"\", \"\"\"y\"\"\"]")
 		assertNoError(t, err)

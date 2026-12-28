@@ -2114,9 +2114,7 @@ func (p *parser) extractMultiLineString() (String, error) {
 func (p *parser) isTokenConcatenable(currentText string, peeked rune) bool {
 	return currentText != "" && // the empty token at the end of the input would otherwise pass as an unquoted string
 		!isComment(currentText, peeked) &&
-		(isSubstitution(currentText, peeked) ||
-			isUnquotedString(currentText) ||
-			(p.currentRune == scanner.String && !isMultiLineString(currentText, peeked)))
+		(isSubstitution(currentText, peeked) || isUnquotedString(currentText) || p.currentRune == scanner.String)
 }
 
 type concatenationCategory int
