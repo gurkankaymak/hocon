@@ -464,6 +464,31 @@ func TestExtractObject(t *testing.T) {
 		assertDeepEqual(t, got, expected)
 	})
 
+	for input, want := range map[string]Object{
+		`include "testdata/a.conf", c = 3`:                        {"a": Int(1), "c": Int(3)},
+		`include "testdata/a.conf",c = 3`:                         {"a": Int(1), "c": Int(3)},
+		`include file("testdata/a.conf"),`:                        {"a": Int(1)},
+		"include \"testdata/a.conf\" # comment\n, c = 3":          {"a": Int(1), "c": Int(3)},
+		`{include "testdata/a.conf", include "testdata/b.conf",}`: {"a": Int(1), "b": Int(2)},
+		`o {include required(file("testdata/a.conf")), a.b = 2}`:  {"o": Object{"a": Object{"b": Int(2)}}},
+	} {
+		t.Run("parse a comma after an include: "+input, func(t *testing.T) {
+			parser := newParser(strings.NewReader(input))
+			parser.advance()
+			got, err := parser.extractObject()
+			assertNoError(t, err)
+			assertDeepEqual(t, got, want)
+		})
+	}
+
+	t.Run("return an adjacentCommasError if there are two adjacent commas after an include", func(t *testing.T) {
+		parser := newParser(strings.NewReader(`include "testdata/a.conf",, c = 3`))
+		parser.advance()
+		got, err := parser.extractObject()
+		assertError(t, err, adjacentCommasError(1, 27))
+		assertNil(t, got)
+	})
+
 	t.Run("parse correctly if the last line is a comment", func(t *testing.T) {
 		config := `{
 			a: 1

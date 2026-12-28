@@ -1055,6 +1055,12 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 
 			mergeObjects(object, includedObject)
 			p.advance()
+			p.consumeComments()
+
+			if err := p.skipComma(); err != nil {
+				return nil, err
+			}
+
 			continue
 		}
 
@@ -1184,12 +1190,8 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 			return nil, missingCommaError(p.scanner.Line, p.scanner.Column)
 		}
 
-		if p.scanner.TokenText() == commaToken {
-			p.advance() // skip ","
-
-			if p.scanner.TokenText() == commaToken {
-				return nil, adjacentCommasError(p.scanner.Line, p.scanner.Column)
-			}
+		if err := p.skipComma(); err != nil {
+			return nil, err
 		}
 
 		if !parenthesisBalanced && p.scanner.TokenText() == objectEndToken {
@@ -1206,6 +1208,21 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 	}
 
 	return object, nil
+}
+
+// skipComma skips the comma after a field or an include, if there is one
+func (p *parser) skipComma() error {
+	if p.scanner.TokenText() != commaToken {
+		return nil
+	}
+
+	p.advance()
+
+	if p.scanner.TokenText() == commaToken {
+		return adjacentCommasError(p.scanner.Line, p.scanner.Column)
+	}
+
+	return nil
 }
 
 // extractKey concatenates the parts of a key as in a value, e.g. `a "b.c"` is the key "a b.c"
