@@ -2513,6 +2513,31 @@ func TestConcatenations(t *testing.T) {
 		assertNil(t, got)
 	})
 
+	for _, tc := range []struct {
+		name, input string
+		want        Object
+	}{
+		{"arrays", "a = [\n1\n] [2]\nb = 3", Object{"a": Array{Int(1), Int(2)}, "b": Int(3)}},
+		{"objects", "a = {\nk = 1\n} {\nm = 2\n} {n = 3}\nb = 3", Object{"a": Object{"k": Int(1), "m": Int(2), "n": Int(3)}, "b": Int(3)}},
+		{"object of a dotted key", "x.a = {\nk = 1\n} {m = 2}", Object{"x": Object{"a": Object{"k": Int(1), "m": Int(2)}}}},
+		{"array and substitution", "a = [\n1\n] ${b}\nb = [2]", Object{"a": Array{Int(1), Int(2)}, "b": Array{Int(2)}}},
+		{"array and self-reference", "a = [1]\na = [\n2\n] ${a}", Object{"a": Array{Int(2), Int(1)}}},
+		{"appended array", "a += [\n1\n] [2]", Object{"a": Array{Array{Int(1), Int(2)}}}},
+		{"multi-line string", "a = \"\"\"x\ny\"\"\" z\nb = 3", Object{"a": String("x\ny z"), "b": Int(3)}},
+	} {
+		t.Run("concatenate the values that follow a value of several lines: "+tc.name, func(t *testing.T) {
+			got, err := ParseString(tc.input)
+			assertNoError(t, err)
+			assertDeepEqual(t, got, &Config{tc.want})
+		})
+	}
+
+	t.Run("do not concatenate the next line to an unquoted string with an apostrophe", func(t *testing.T) {
+		got, err := ParseString("a = don't\nb = 2")
+		assertNoError(t, err)
+		assertEquals(t, got.GetInt("b"), 2)
+	})
+
 	t.Run("keep the arrays on separate lines as separate values", func(t *testing.T) {
 		got, err := ParseString("a : [1, 2]\nb : [3, 4]")
 		assertNoError(t, err)
@@ -2928,6 +2953,12 @@ func TestExtractArray(t *testing.T) {
 		assertNil(t, got)
 	})
 
+	t.Run("return missingCommaError if a concatenation is followed by a value of another type", func(t *testing.T) {
+		got, err := ParseString("a = [x y {b = 1}]")
+		assertError(t, err, missingCommaError(1, 10))
+		assertNil(t, got)
+	})
+
 	t.Run("return adjacentCommasError if there are two adjacent commas between the elements of the array", func(t *testing.T) {
 		parser := newParser(strings.NewReader("[1,,2]"))
 		parser.advance()
@@ -2972,6 +3003,10 @@ func TestExtractArray(t *testing.T) {
 		{"substitutions", "[${?nonExisting}a\n${?nonExisting}b]", Array{String("a"), String("b")}},
 		{"arrays", "[[1] [2]\n[3] [4]]", Array{Array{Int(1), Int(2)}, Array{Int(3), Int(4)}}},
 		{"object that ends on the next line", "[{a = 1} {b = 2\n} {c = 3}\n{d = 4}]", Array{Object{"a": Int(1), "b": Int(2), "c": Int(3)}, Object{"d": Int(4)}}},
+		{"array of several lines", "[[\n1\n] [2]\n[3]]", Array{Array{Int(1), Int(2)}, Array{Int(3)}}},
+		{"object of several lines", "[{\na = 1\n} {} {b = 2}\n{a = 3}]", Array{Object{"a": Int(1), "b": Int(2)}, Object{"a": Int(3)}}},
+		{"multi-line string", "[\"\"\"x\ny\"\"\" z\n\"\"\"x\ny\"\"\"]", Array{String("x\ny z"), String("x\ny")}},
+		{"comment with an apostrophe", "[1 # don't\n2]", Array{Int(1), Int(2)}},
 	} {
 		t.Run("extract the concatenated elements on separate lines: "+tc.name, func(t *testing.T) {
 			got, err := ParseString("a = " + tc.input)

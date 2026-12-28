@@ -168,6 +168,10 @@ func (p *parser) parseUnresolved() (*Config, error) {
 
 func (p *parser) advance() {
 	p.lastLine = p.scanner.Pos().Line
+	if p.currentRune == scanner.Char && strings.HasSuffix(p.scanner.TokenText(), "\n") {
+		p.lastLine-- // the token of an unclosed apostrophe includes the newline, e.g. "'t\n" in "don't\n"
+	}
+
 	p.currentRune = p.scanner.Scan()
 
 	var builder strings.Builder
@@ -1156,17 +1160,9 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 
 			// the rest of the line belongs to the value, it is concatenated before the value is combined with an earlier
 			// value of the key, so that a self-reference in any part of it refers to that earlier value, e.g. "a = b ${a}"
-			for p.scanner.Line == lastRow && p.scanner.TokenText() != "" {
-				concatenated, err := p.checkConcatenation(value)
-				if err != nil {
-					return nil, err
-				}
-
-				if concatenated == nil {
-					break
-				}
-
-				value = concatenated
+			value, err = p.concatenateRestOfLine(value)
+			if err != nil {
+				return nil, err
 			}
 
 			value = p.literalOf(value) // the text is kept for the substitutions that refer to the field
@@ -1527,6 +1523,24 @@ func (p *parser) checkConcatenation(lastValue Value) (Value, error) {
 	return nil, nil
 }
 
+// concatenateRestOfLine concatenates the given value with the values that follow it on the line on which it ends
+func (p *parser) concatenateRestOfLine(value Value) (Value, error) {
+	for p.scanner.Line == p.lastLine && p.currentRune != ',' && p.currentRune != ']' && p.currentRune != '}' {
+		concatenated, err := p.checkConcatenation(value)
+		if err != nil {
+			return nil, err
+		}
+
+		if concatenated == nil {
+			break
+		}
+
+		value = concatenated
+	}
+
+	return value, nil
+}
+
 // withText keeps the text of the given value, a number, boolean or duration that has just been extracted (see literalOf)
 func (p *parser) withText(value Value, text string) Value {
 	p.lastText = text
@@ -1621,41 +1635,20 @@ func (p *parser) extractArray() (Array, error) {
 			return nil, err
 		}
 
-		p.consumeComments()
-		token = p.scanner.TokenText()
-
-		// at the end of the input there is nothing left to concatenate, the array is reported as not closed below
-		if p.scanner.Line == lastRow && token != commaToken && token != arrayEndToken && p.currentRune != scanner.EOF {
-			concatenatedValue, err := p.checkConcatenation(value)
-			if err != nil {
-				return nil, err
-			}
-			if concatenatedValue == nil {
-				return nil, missingCommaError(p.scanner.Line, p.scanner.Column)
-			} else {
-				lastValue := concatenatedValue
-				token = p.scanner.TokenText()
-				for concatenatedValue != nil && token != commaToken && token != arrayEndToken && p.scanner.Line == p.lastLine {
-					concatenatedValue, err = p.checkConcatenation(lastValue)
-					if err != nil {
-						return nil, err
-					}
-					if concatenatedValue != nil {
-						lastValue = concatenatedValue
-					} else {
-						break
-					}
-					token = p.scanner.TokenText()
-				}
-				array = append(array, lastValue)
-			}
-		} else {
-			array = append(array, value)
+		value, err = p.concatenateRestOfLine(value)
+		if err != nil {
+			return nil, err
 		}
 
-		// a comment can also end a concatenated value
+		array = append(array, value)
+
 		p.consumeComments()
 		token = p.scanner.TokenText()
+
+		// at the end of the input the array is reported as not closed below
+		if p.scanner.Line == lastRow && token != commaToken && token != arrayEndToken && p.currentRune != scanner.EOF {
+			return nil, missingCommaError(p.scanner.Line, p.scanner.Column)
+		}
 
 		if p.scanner.TokenText() == commaToken {
 			p.advance() // skip comma
