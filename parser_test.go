@@ -2161,7 +2161,7 @@ func TestKeysWithoutValue(t *testing.T) {
 
 	t.Run("return an error if a key is followed by a value without a separator", func(t *testing.T) {
 		got, err := ParseString("a 1")
-		assertError(t, err, invalidKeyValueSeparatorError("a", "1", 1, 3))
+		assertError(t, err, invalidKeyValueSeparatorError("a 1", "", 1, 4))
 		assertNil(t, got)
 	})
 
@@ -2293,6 +2293,83 @@ func TestUnquotedValuesAndKeysWithDots(t *testing.T) {
 		got, err := ParseString("{.a:1}")
 		assertError(t, err, leadingPeriodError(1, 2))
 		assertNil(t, got)
+	})
+
+	t.Run("return a leadingPeriodError if a numeric key starts with a period", func(t *testing.T) {
+		got, err := ParseString(".5 = 1")
+		assertError(t, err, leadingPeriodError(1, 1))
+		assertNil(t, got)
+	})
+}
+
+func TestUnquotedStringsWithApostrophesAndParentheses(t *testing.T) {
+	for input, want := range map[string]Object{
+		"a = don't\r\nb = 2":               {"a": String("don't"), "b": Int(2)},
+		"a = don't # it's\nb = 2":          {"a": String("don't"), "b": Int(2)},
+		"a = [don't, can't\n'x', 5's]":     {"a": Array{String("don't"), String("can't"), String("'x'"), String("5's")}},
+		"o { a = don't }":                  {"o": Object{"a": String("don't")}},
+		"a += don't\na += 'x  y'":          {"a": Array{String("don't"), String("'x  y'")}},
+		"n = 1\na = '${n}' it's":           {"n": Int(1), "a": String("'1' it's")},
+		"a = 1.10 (beta)\nb = 5 s(x)":      {"a": String("1.10 (beta)"), "b": String("5 s(x)")},
+		"a = [(5), foo(bar)\nfile(\"x\")]": {"a": Array{String("(5)"), String("foo(bar)"), String("file(x)")}},
+		"n = 1\na = (${n})":                {"n": Int(1), "a": String("(1)")},
+	} {
+		t.Run(input, func(t *testing.T) {
+			got, err := ParseString(input)
+			assertNoError(t, err)
+			assertDeepEqual(t, got, &Config{want})
+		})
+	}
+}
+
+func TestConcatenatedKeys(t *testing.T) {
+	for input, want := range map[string]Object{
+		"don't = 1\n'a b' = 2":        {"don't": Int(1), "'a b'": Int(2)},
+		"a/b = 1, 50% { ~c += 2 }":    {"a/b": Int(1), "50%": Object{"~c": Array{Int(2)}}},
+		"a  b.c\td = 1":               {"a  b": Object{"c\td": Int(1)}},
+		"a.1.5 = 1\nb 5.5 = 2":        {"a": Object{"1": Object{"5": Int(1)}}, "b 5": Object{"5": Int(2)}},
+		"a \"b.c\"d = 1":              {"a b.cd": Int(1)},
+		"\"\"\"a \"b\n\"\"\" c.d = 1": {"a \"b\n c": Object{"d": Int(1)}},
+		"(a) { 'b (c)' = 1 }":         {"(a)": Object{"'b (c)'": Int(1)}},
+		"@a = 1":                      {"@a": Int(1)},
+	} {
+		t.Run(input, func(t *testing.T) {
+			got, err := ParseString(input)
+			assertNoError(t, err)
+			assertDeepEqual(t, got, &Config{want})
+		})
+	}
+
+	for input, want := range map[string]error{
+		"a//b = 1":    invalidKeyValueSeparatorError("a", "/", 1, 2),
+		"a b\nc = 1":  invalidKeyValueSeparatorError("a b", "c", 2, 1),
+		"a \"\\q\"=1": invalidQuotedStringError(`"\q"`, 1, 3),
+	} {
+		t.Run("return an error: "+input, func(t *testing.T) {
+			got, err := ParseString(input)
+			assertError(t, err, want)
+			assertNil(t, got)
+		})
+	}
+
+	for path, key := range map[string]string{
+		"a  b":      `"a  b"`,
+		" a b ":     `"a b"`,
+		"a \"b.c\"": `"a b.c"`,
+		"x . a b.c": `x."a b".c`,
+		"don't (b)": `"don't (b)"`,
+	} {
+		t.Run("resolve the path: "+path, func(t *testing.T) {
+			got, err := ParseString("v = ${" + path + "}\n" + key + " = 1")
+			assertNoError(t, err)
+			assertEquals(t, got.Get("v"), Int(1))
+		})
+	}
+
+	t.Run("do not drop the whitespaces inside the key of a path", func(t *testing.T) {
+		got, err := ParseString("ab = 1\nc = ${?a b}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"ab": Int(1)}})
 	})
 }
 
@@ -2583,7 +2660,7 @@ func TestConcatenations(t *testing.T) {
 	t.Run("do not concatenate the next line to an unquoted string with an apostrophe", func(t *testing.T) {
 		got, err := ParseString("a = don't\nb = 2")
 		assertNoError(t, err)
-		assertEquals(t, got.GetInt("b"), 2)
+		assertDeepEqual(t, got, &Config{Object{"a": String("don't"), "b": Int(2)}})
 	})
 
 	t.Run("keep the arrays on separate lines as separate values", func(t *testing.T) {

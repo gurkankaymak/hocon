@@ -32,7 +32,7 @@ const (
 var forbiddenCharacters = map[string]bool{
 	"$": true, `"`: true, objectStartToken: true, objectEndToken: true, arrayStartToken: true, arrayEndToken: true,
 	colonToken: true, equalsToken: true, commaToken: true, "+": true, commentToken: true, "`": true, "^": true, "?": true,
-	"!": true, "@": true, "*": true, "&": true, `\`: true, "(": true, ")": true,
+	"!": true, "@": true, "*": true, "&": true, `\`: true,
 }
 
 type parser struct {
@@ -65,6 +65,7 @@ func newScanner(src io.Reader) *scanner.Scanner {
 	s.Init(src)
 	s.Whitespace ^= 1<<'\t' | 1<<' '                       // do not skip tabs and spaces
 	s.Mode &^= scanner.ScanComments | scanner.SkipComments // do not treat the go comments ('//' and '/* */') as comments, hocon comments ('#' and '//') are handled by the parser
+	s.Mode &^= scanner.ScanChars                           // an apostrophe is an ordinary character of an unquoted string
 	s.Error = func(*scanner.Scanner, string) {}            // do not print errors to stderr
 	s.IsIdentRune = func(ch rune, i int) bool {
 		return ch == '_' || ch == '-' && i > 0 || unicode.IsLetter(ch) || unicode.IsDigit(ch) && i > 0
@@ -168,10 +169,6 @@ func (p *parser) parseUnresolved() (*Config, error) {
 
 func (p *parser) advance() {
 	p.lastLine = p.scanner.Pos().Line
-	if p.currentRune == scanner.Char && strings.HasSuffix(p.scanner.TokenText(), "\n") {
-		p.lastLine-- // the token of an unclosed apostrophe includes the newline, e.g. "'t\n" in "don't\n"
-	}
-
 	p.currentRune = p.scanner.Scan()
 
 	var builder strings.Builder
@@ -1067,64 +1064,33 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 			break
 		}
 
-		key := p.scanner.TokenText()
-		if !strings.HasPrefix(key, `"`) && key != dotToken {
-			mode := p.scanner.Mode
-			// glue the tokens that immediately follow, as the scanner splits keys with numeric path segments like ".2g" into multiple tokens
-			for isAdjacentKeyRune(p.scanner.Peek()) {
-				if strings.HasSuffix(key, "-") {
-					// keep the dots after a minus as path separators, the scanner would otherwise read "2.3" of "1-2.3" as a float
-					p.scanner.Mode &^= scanner.ScanFloats
-				}
-				p.advance()
-				key += p.scanner.TokenText()
-			}
-			p.scanner.Mode = mode
-		}
+		mode := p.scanner.Mode
+		p.scanner.Mode &^= scanner.ScanFloats // a period between digits separates keys too, e.g. in "a.1.5"
 
-		if strings.HasPrefix(key, `"`) {
-			// a quoted key can have any characters, e.g. "+" or "."
-			unquotedKey, err := p.unquote(key)
-			if err != nil {
-				return nil, err
-			}
-
-			key = unquotedKey
-		} else {
-			if strings.HasPrefix(key, dotToken) && key != dotToken {
-				key = strings.TrimPrefix(key, dotToken)
-			}
-
-			if forbiddenCharacters[key] {
-				return nil, invalidKeyError(key, p.scanner.Line, p.scanner.Column)
-			}
-
-			if key == dotToken {
-				return nil, leadingPeriodError(p.scanner.Line, p.scanner.Column)
-			}
+		key, err := p.extractKey()
+		if err != nil {
+			return nil, err
 		}
 
 		p.path = append(p.path, key)
-
-		p.advance()
 		text := p.scanner.TokenText()
 
-		startsWithDot := strings.HasPrefix(text, dotToken) && text != dotToken
-		isNestedObjectPath := text == dotToken || text == objectStartToken || startsWithDot
+		if text == dotToken {
+			p.advance() // skip "."
 
-		if isNestedObjectPath {
-			if text == dotToken {
-				p.advance() // skip "."
-
-				if p.scanner.TokenText() == dotToken || strings.HasPrefix(p.scanner.TokenText(), dotToken) {
-					return nil, adjacentPeriodsError(p.scanner.Line, p.scanner.Column)
-				}
-
-				if isSeparator(p.scanner.TokenText(), p.scanner.Peek()) {
-					return nil, trailingPeriodError(p.scanner.Line, p.scanner.Column-1)
-				}
+			if p.scanner.TokenText() == dotToken {
+				return nil, adjacentPeriodsError(p.scanner.Line, p.scanner.Column)
 			}
 
+			if isSeparator(p.scanner.TokenText(), p.scanner.Peek()) {
+				return nil, trailingPeriodError(p.scanner.Line, p.scanner.Column-1)
+			}
+		}
+
+		p.scanner.Mode = mode
+		isNestedObjectPath := text == dotToken || text == objectStartToken
+
+		if isNestedObjectPath {
 			lastRow = p.scanner.Line
 
 			extractedObject, err := p.extractObject(true)
@@ -1232,6 +1198,56 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 	}
 
 	return object, nil
+}
+
+// extractKey concatenates the parts of a key as in a value, e.g. `a "b.c"` is the key "a b.c"
+func (p *parser) extractKey() (string, error) {
+	token := p.scanner.TokenText()
+
+	if strings.HasPrefix(token, dotToken) {
+		return "", leadingPeriodError(p.scanner.Line, p.scanner.Column)
+	}
+
+	if forbiddenCharacters[token] && !isAdjacentKeyRune(p.scanner.Peek()) { // "@a" is accepted
+		return "", invalidKeyError(token, p.scanner.Line, p.scanner.Column)
+	}
+
+	key, err := p.extractKeyPart(token)
+	for err == nil && p.scanner.Line == p.lastLine && p.isKeyPart(p.scanner.TokenText()) {
+		whitespaces := p.lastConsumedWhitespaces
+
+		var part string
+		part, err = p.extractKeyPart(p.scanner.TokenText())
+		key += whitespaces + part
+	}
+
+	return key, err
+}
+
+func (p *parser) isKeyPart(token string) bool {
+	if token == "" || token == dotToken || forbiddenCharacters[token] || isComment(token, p.scanner.Peek()) {
+		return false
+	}
+
+	return p.currentRune == scanner.String || isUnquotedString(token)
+}
+
+func (p *parser) extractKeyPart(token string) (string, error) {
+	if isMultiLineString(token, p.scanner.Peek()) {
+		text, err := p.extractMultiLineString()
+		return string(text), err
+	}
+
+	if p.currentRune == scanner.String { // it can have any characters, e.g. "+" or "."
+		var err error
+		if token, err = p.unquote(token); err != nil {
+			return "", err
+		}
+	}
+
+	p.advance()
+
+	return token, nil
 }
 
 func mergeObjects(existing Object, new Object) {
@@ -1976,6 +1992,11 @@ func (p *parser) extractSubstitution() (*Substitution, error) {
 
 		if forbiddenCharacters[token] {
 			return nil, invalidKeyError(token, p.scanner.Line, p.scanner.Column)
+		}
+
+		if previousToken != dotToken && !strings.HasPrefix(token, dotToken) { // the whitespaces inside a key belong to it
+			key.WriteString(p.lastConsumedWhitespaces)
+			pathBuilder.WriteString(p.lastConsumedWhitespaces)
 		}
 
 		previousToken = token
