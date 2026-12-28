@@ -2230,6 +2230,23 @@ func TestUnquotedValuesAndKeysWithDots(t *testing.T) {
 		}})
 	})
 
+	for input, want := range map[string]Value{
+		"106751 days":            Duration(106751 * 24 * time.Hour),
+		"106752 days":            String("106752 days"),
+		"-365000d":               String("-365000d"),
+		"300000.5 days":          String("300000.5 days"),
+		"-1e20s":                 String("-1e20s"),
+		"9223372036854775807ns":  Duration(1<<63 - 1),
+		"-9223372036854775808ns": Duration(-1 << 63),
+		"9223372036854775808ns":  String("9223372036854775808ns"),
+	} {
+		t.Run("parse a duration as a string if it is too long: "+input, func(t *testing.T) {
+			got, err := ParseString("a = " + input + "\nb = [" + input + "]\nc = ${a}\nd = every ${a}")
+			assertNoError(t, err)
+			assertDeepEqual(t, got, &Config{Object{"a": want, "b": Array{want}, "c": want, "d": String("every " + input)}})
+		})
+	}
+
 	for _, tc := range []struct {
 		name, input string
 		want        Object

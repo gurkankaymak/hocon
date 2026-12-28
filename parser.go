@@ -1714,11 +1714,10 @@ func (p *parser) extractValue() (Value, error) {
 			return String(token), nil
 		}
 
-		durationUnit := p.extractDurationUnit()
-		if durationUnit != 0 {
+		if p.extractDurationUnit() != 0 {
 			text := token + p.lastConsumedWhitespaces + p.scanner.TokenText()
 			p.advance()
-			return p.withText(Duration(time.Duration(value)*durationUnit), text), nil
+			return p.withText(durationOf(text), text), nil
 		}
 
 		return p.withText(Int(value), token), nil
@@ -1741,11 +1740,10 @@ func (p *parser) extractValue() (Value, error) {
 			}
 		}
 
-		durationUnit := p.extractDurationUnit()
-		if durationUnit != 0 {
+		if p.extractDurationUnit() != 0 {
 			text := token + p.lastConsumedWhitespaces + p.scanner.TokenText()
 			p.advance()
-			return p.withText(Duration(time.Duration(value*float64(durationUnit))), text), nil
+			return p.withText(durationOf(text), text), nil
 		}
 
 		return p.withText(Float64(value), token), nil
@@ -1862,8 +1860,13 @@ func numberLedValue(text string) Value {
 		return Float64(value)
 	}
 
-	if duration, ok := durationOf(text); ok {
-		return duration
+	return durationOf(text)
+}
+
+// durationOf returns the text as a Duration
+func durationOf(text string) Value {
+	if duration, ok := durationFromString(text); ok {
+		return Duration(duration)
 	}
 
 	return String(text)
@@ -1880,24 +1883,6 @@ func splitDuration(text string) (string, time.Duration) {
 	}
 
 	return text[:unitStart], durationUnitOf(text[unitStart:])
-}
-
-// durationOf converts texts like "10s" or "1.5hours" to a Duration
-func durationOf(text string) (Duration, bool) {
-	number, unit := splitDuration(text)
-	if unit == 0 {
-		return 0, false
-	}
-
-	if value, err := strconv.Atoi(number); err == nil {
-		return Duration(time.Duration(value) * unit), true
-	}
-
-	if value, err := strconv.ParseFloat(number, 64); err == nil {
-		return Duration(time.Duration(value * float64(unit))), true
-	}
-
-	return 0, false
 }
 
 func isAdjacentValueRune(ch rune) bool {

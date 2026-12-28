@@ -724,6 +724,15 @@ func TestGetDurationE(t *testing.T) {
 		})
 	}
 
+	t.Run("return an error for an unquoted duration that is too long", func(t *testing.T) {
+		config, err := ParseString("a = 365000 days")
+		assertNoError(t, err)
+
+		got, err := config.GetDurationE("a")
+		assertError(t, err, cannotParseError(String("365000 days"), "Duration"))
+		assertEquals(t, got, time.Duration(0))
+	})
+
 	t.Run("convert quoted values and environment variables", func(t *testing.T) {
 		t.Setenv("TEST_GET_DURATION", "30s")
 
