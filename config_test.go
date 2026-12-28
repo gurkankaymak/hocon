@@ -887,6 +887,28 @@ func TestWithFallback(t *testing.T) {
 		assertDeepEqual(t, got, &Config{Object{"a": Object{"x": Int(1), "y": Int(2)}, "b": Object{"x": Int(1)}}})
 		assertDeepEqual(t, fallback, &Config{Object{"a": Object{"x": Int(1)}, "b": Object{"x": Int(1)}}})
 	})
+
+	t.Run("not merge an object of an unresolved config into the one in the fallback config if the key has another value before it", func(t *testing.T) {
+		for _, inputs := range [][]string{
+			{"a { b = null, b { x = 1 } }", "a { b { z = 3 }, c = 4 }"},
+			{"a { b = null, b { x = 1 } }", "a = ${d}\nd { b { z = 3 }, c = 4 }"},
+			{"a = ${?e}\na { b = null, b { x = 1 } }", "a { b { z = 3 }, c = 4 }"},
+			{"a { b { x = 1 } }", "a { b = null, b { x = 2 } }", "a { b { z = 3 }, c = 4 }"},
+		} {
+			got := &Config{Object{}}
+
+			for _, input := range inputs {
+				fallback, err := ParseStringUnresolved(input)
+				assertNoError(t, err)
+
+				got = got.WithFallback(fallback)
+			}
+
+			got, err := got.Resolve()
+			assertNoError(t, err)
+			assertDeepEqual(t, got.GetObject("a"), Object{"b": Object{"x": Int(1)}, "c": Int(4)})
+		}
+	})
 }
 
 func TestResolve(t *testing.T) {
@@ -1067,6 +1089,14 @@ func TestFind(t *testing.T) {
 		object := Object{"a": Int(1)}
 		got := object.find("a.b")
 		assertNil(t, got)
+	})
+
+	t.Run("find an object that follows another value of its key, and the values in it, in an unresolved config", func(t *testing.T) {
+		config, err := ParseStringUnresolved("a = 1, a { b = 2 }")
+		assertNoError(t, err)
+		assertDeepEqual(t, config.Get("a"), Object{"b": Int(2)})
+		assertDeepEqual(t, config.Get("a.b"), Int(2))
+		assertEquals(t, config.String(), "{a:{b:2}}")
 	})
 }
 

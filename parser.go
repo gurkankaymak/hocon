@@ -373,8 +373,8 @@ func processValueWithAlternative(root Object, withAlternative *valueWithAlternat
 		return err
 	}
 
-	if isObjectValue(value) {
-		resolveFunc(concatenation{value, alternative}) // normalize merges the objects
+	if isObjectValue(value) && withAlternative.resets != Value(null) {
+		resolveFunc(appendWithResets(concatenation{value}, alternative, withAlternative.resets)) // normalize merges the objects
 	} else {
 		resolveFunc(alternative)
 	}
@@ -654,15 +654,20 @@ func lookupPath(root Object, value Value, keys []string, r *resolution) (Value, 
 			return nil, nil // the alternative overrides the original value with a value that has no keys
 		}
 	case concatenation:
-		var found Value
+		var found, resets Value
 
 		for _, element := range v {
+			if ofNext, ok := element.(resetKeys); ok {
+				resets = resetsAt(ofNext.Object, keys)
+				continue
+			}
+
 			elementValue, err := lookupPath(root, element, keys, r)
 			if err != nil {
 				return nil, err
 			}
 
-			found = overriddenBy(found, elementValue)
+			found, resets = overriddenBy(found, elementValue, resets), nil
 		}
 
 		return found, nil
@@ -681,9 +686,10 @@ func lookupPath(root Object, value Value, keys []string, r *resolution) (Value, 
 }
 
 // overriddenBy returns the value at a path that has the given values in two definitions of a key on the path, or in two
-// objects of a concatenation: the later one overrides, or is merged into, the earlier one. Either of them can be nil.
-func overriddenBy(earlier, later Value) Value {
-	if earlier == nil {
+// objects of a concatenation: the later one overrides, or is merged into, the earlier one, except into the given resets
+// (see resetsAt). Each of them can be nil.
+func overriddenBy(earlier, later, resets Value) Value {
+	if earlier == nil || later == nil && resets == Value(null) {
 		return later
 	}
 
@@ -692,7 +698,7 @@ func overriddenBy(earlier, later Value) Value {
 	}
 
 	// wrapped, as they are not two definitions of one key, the later one does not look back to the earlier one
-	return &valueWithAlternative{value: definition{Value: earlier}, alternative: definition{Value: later}}
+	return &valueWithAlternative{value: definition{Value: earlier}, alternative: definition{Value: later}, resets: resets}
 }
 
 // valueKind is what a value resolves to, as far as looking into it is concerned
@@ -778,7 +784,7 @@ func lookupValueWithObjectAlternative(root Object, withAlternative *valueWithAlt
 		return nil, err
 	}
 
-	return overriddenBy(found, foundInAlternative), nil
+	return overriddenBy(found, foundInAlternative, resetsAt(withAlternative.resets, keys)), nil
 }
 
 // substitutionTarget returns the value the given substitution refers to and what that resolves to: the value in the
@@ -958,6 +964,11 @@ func mergeConcatenatedObjects(concat concatenation) (Value, error) {
 
 	for _, value := range concat {
 		if isWhitespaceString(value) {
+			continue
+		}
+
+		if resets, ok := value.(resetKeys); ok {
+			merged = without(merged, resets.Object)
 			continue
 		}
 
@@ -1297,6 +1308,8 @@ func mergeObjects(existing Object, new Object) {
 //   - a new object is merged into an existing object, and kept as the alternative of an existing value that is not
 //     resolved yet (a substitution, a concatenation or a value with alternative), to be merged into it if that
 //     resolves to an object
+//   - a new object overrides any other existing value, which is kept as null so that the object is not merged into an
+//     earlier object of the key later, e.g. the one in the file that includes this one
 //   - a new substitution or concatenation keeps the existing value as the fallback for an undefined result, or to be
 //     merged into if both resolve to objects
 //   - the definitions of a new value with alternative (a key defined more than once) are applied on top of the
@@ -1305,22 +1318,129 @@ func mergeObjects(existing Object, new Object) {
 func overrideValue(existing, new Value) Value {
 	switch v := new.(type) {
 	case Object:
-		switch existing.Type() {
-		case ObjectType:
-			mergeObjects(existing.(Object), v)
+		if object, ok := objectOf(existing); ok {
+			mergeObjects(object, v)
 			return existing
-		case SubstitutionType, ConcatenationType, valueWithAlternativeType:
-			return &valueWithAlternative{value: existing, alternative: v}
 		}
 
-		return v
+		if !isUnresolved(existing) {
+			return &valueWithAlternative{value: null, alternative: v}
+		}
+
+		return newValueWithAlternative(existing, v)
 	case *Substitution, concatenation:
-		return &valueWithAlternative{value: existing, alternative: v}
+		return newValueWithAlternative(existing, v)
 	case *valueWithAlternative:
-		return &valueWithAlternative{value: overrideValue(existing, v.value), alternative: v.alternative}
+		return &valueWithAlternative{value: overrideValue(existing, v.value), alternative: v.alternative, resets: v.resets}
 	default:
 		return new
 	}
+}
+
+func newValueWithAlternative(value, alternative Value) *valueWithAlternative {
+	return &valueWithAlternative{value: value, alternative: alternative, resets: resetsOf(alternative)}
+}
+
+func isUnresolved(value Value) bool {
+	switch value.(type) {
+	case *Substitution, concatenation, *valueWithAlternative:
+		return true
+	default:
+		return false
+	}
+}
+
+// resetsOf returns the keys that the given value sets to something other than an object before their object, as null in
+// an object, e.g. { c: null } for { c = 1, c { a = 2 } }, or nil if there are none. The object of such a key is not merged
+// into an earlier one.
+func resetsOf(value Value) Value {
+	resets := Object{}
+	if addResets(resets, value, map[containerID]bool{}); len(resets) == 0 {
+		return nil
+	}
+
+	return resets
+}
+
+// addResets adds the resets of the given value to the given ones, and reports whether the value itself is reset. It
+// checks an object without resets once, as the values can share it (see containerIDOf).
+func addResets(resets Object, value Value, withoutResets map[containerID]bool) bool {
+	switch v := value.(type) {
+	case Object:
+		id, _ := containerIDOf(v)
+		if withoutResets[id] {
+			return false
+		}
+
+		for key, element := range v {
+			elementResets, ok := resets[key].(Object)
+			if !ok {
+				elementResets = Object{}
+			}
+
+			if resets[key] == Value(null) || addResets(elementResets, element, withoutResets) {
+				resets[key] = null
+			} else if len(elementResets) > 0 {
+				resets[key] = elementResets
+			}
+		}
+
+		withoutResets[id] = len(resets) == 0
+	case concatenation:
+		for _, element := range v {
+			addResets(resets, element, withoutResets)
+		}
+	case *valueWithAlternative:
+		category := concatenationCategoryOf(v.value)
+		if category != concatenatesObjects && category != concatenatesAnything {
+			return true
+		}
+
+		return addResets(resets, v.value, withoutResets) || addResets(resets, v.alternative, withoutResets)
+	}
+
+	return false
+}
+
+// resetsAt returns the given resets for the value at the given keys, null if one of the keys is reset
+func resetsAt(resets Value, keys []string) Value {
+	for _, key := range keys {
+		object, ok := resets.(Object)
+		if !ok {
+			break
+		}
+
+		resets = object[key]
+	}
+
+	return resets
+}
+
+// without returns the given object without the given resets, the object is not modified
+func without(object, resets Object) Object {
+	result := make(Object, len(object))
+
+	for key, value := range object {
+		element, isObject := value.(Object)
+		if elementResets, ok := resets[key].(Object); ok && isObject {
+			value = without(element, elementResets)
+		}
+
+		if resets[key] != Value(null) {
+			result[key] = value
+		}
+	}
+
+	return result
+}
+
+// appendWithResets appends the given value to the given concatenation, after its resets if there are any
+func appendWithResets(concat concatenation, value, resets Value) concatenation {
+	if keys, ok := resets.(Object); ok {
+		concat = append(concat, resetKeys{keys})
+	}
+
+	return append(concat, value)
 }
 
 // mergedObject returns the new object merged into the existing one as mergeObjects merges them, but without modifying
@@ -1377,11 +1497,19 @@ func (m merges) object(existing, new Object) Object {
 func (m merges) value(existing, new Value) Value {
 	switch v := new.(type) {
 	case Object:
-		if existingObject, ok := existing.(Object); ok {
-			return m.object(existingObject, v)
+		if object, ok := existing.(Object); ok {
+			return m.object(object, v)
+		}
+
+		if object, ok := objectOf(existing); ok {
+			return &valueWithAlternative{value: null, alternative: m.object(object, v)}
+		}
+
+		if !isUnresolved(existing) {
+			return v // without the null of overrideValue, as the config can be a resolved one
 		}
 	case *valueWithAlternative:
-		return &valueWithAlternative{value: m.value(existing, v.value), alternative: v.alternative}
+		return &valueWithAlternative{value: m.value(existing, v.value), alternative: v.alternative, resets: v.resets}
 	}
 
 	return overrideValue(existing, new) // it does not modify the existing value in the other cases
@@ -1545,6 +1673,7 @@ func (p *parser) checkAndConcatenate(object Object, key string) (bool, error) {
 		if withAlternative, ok := lastValue.(*valueWithAlternative); ok {
 			// the key is defined again on this line, the rest of the line belongs to the new value
 			withAlternative.alternative = concatenate(withAlternative.alternative, lastConsumedWhitespaces, value)
+			withAlternative.resets = resetsOf(withAlternative.alternative)
 		} else {
 			object[key] = concatenate(lastValue, lastConsumedWhitespaces, value)
 		}
@@ -1632,11 +1761,15 @@ func concatenate(lastValue Value, whitespaces string, value Value) Value {
 		last = lastConcatenation[len(lastConcatenation)-1]
 	}
 
-	if lastObject, ok := last.(Object); ok {
-		if object, ok := value.(Object); ok {
-			mergeObjects(lastObject, object)
-			return lastValue
+	object, isObject := value.(Object)
+	if lastObject, ok := last.(Object); ok && isObject {
+		mergeObjects(lastObject, object)
+
+		if isConcatenation { // the merged object is appended again, with its resets
+			return appendWithResets(lastConcatenation[:len(lastConcatenation)-1], lastObject, resetsOf(lastObject))
 		}
+
+		return lastValue
 	}
 
 	if !isConcatenation {
@@ -1647,6 +1780,10 @@ func concatenate(lastValue Value, whitespaces string, value Value) Value {
 	// makes it defined even if its other parts are undefined optional substitutions, e.g. b in "b = ""${?x}" is ""
 	if whitespaces != "" {
 		lastConcatenation = append(lastConcatenation, String(whitespaces))
+	}
+
+	if isObject {
+		return appendWithResets(lastConcatenation, object, resetsOf(object))
 	}
 
 	return append(lastConcatenation, value)

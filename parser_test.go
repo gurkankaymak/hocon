@@ -470,7 +470,7 @@ func TestExtractObject(t *testing.T) {
 		`include file("testdata/a.conf"),`:                        {"a": Int(1)},
 		"include \"testdata/a.conf\" # comment\n, c = 3":          {"a": Int(1), "c": Int(3)},
 		`{include "testdata/a.conf", include "testdata/b.conf",}`: {"a": Int(1), "b": Int(2)},
-		`o {include required(file("testdata/a.conf")), a.b = 2}`:  {"o": Object{"a": Object{"b": Int(2)}}},
+		`o {include required(file("testdata/a.conf")), a.b = 2}`:  {"o": Object{"a": &valueWithAlternative{value: null, alternative: Object{"b": Int(2)}}}},
 	} {
 		t.Run("parse a comma after an include: "+input, func(t *testing.T) {
 			parser := newParser(strings.NewReader(input))
@@ -581,7 +581,7 @@ func TestExtractObject(t *testing.T) {
 	t.Run("override the existing value if the current value (after equals separator) is object and there is an existing non-object with the same key", func(t *testing.T) {
 		parser := newParser(strings.NewReader("{a=1,a={c:2}}"))
 		parser.advance()
-		expected := Object{"a": Object{"c": Int(2)}}
+		expected := Object{"a": &valueWithAlternative{value: null, alternative: Object{"c": Int(2)}}}
 		got, err := parser.extractObject()
 		assertNoError(t, err)
 		assertDeepEqual(t, got, expected)
@@ -668,7 +668,7 @@ func TestExtractObject(t *testing.T) {
 	t.Run("override the existing value if the current value (after colon separator) is object and there is an existing non-object with the same key", func(t *testing.T) {
 		parser := newParser(strings.NewReader("{a:1,a:{c:2}}"))
 		parser.advance()
-		expected := Object{"a": Object{"c": Int(2)}}
+		expected := Object{"a": &valueWithAlternative{value: null, alternative: Object{"c": Int(2)}}}
 		got, err := parser.extractObject()
 		assertNoError(t, err)
 		assertDeepEqual(t, got, expected)
@@ -695,7 +695,7 @@ func TestExtractObject(t *testing.T) {
 	t.Run("return overwritten object if a key is repeated three times, and the first occurrence is not an object", func(t *testing.T) {
 		parser := newParser(strings.NewReader("{a=1,a{b:1},a{c:2}}"))
 		parser.advance()
-		expected := Object{"a": Object{"b": Int(1), "c": Int(2)}}
+		expected := Object{"a": &valueWithAlternative{value: null, alternative: Object{"b": Int(1), "c": Int(2)}}}
 		got, err := parser.extractObject()
 		assertNoError(t, err)
 		assertDeepEqual(t, got, expected)
@@ -704,7 +704,7 @@ func TestExtractObject(t *testing.T) {
 	t.Run("return overwritten object if a key is repeated three times, and the second occurrence is not an object", func(t *testing.T) {
 		parser := newParser(strings.NewReader("{a{b:1},a=1,a{c:2}}"))
 		parser.advance()
-		expected := Object{"a": Object{"c": Int(2)}}
+		expected := Object{"a": &valueWithAlternative{value: null, alternative: Object{"c": Int(2)}}}
 		got, err := parser.extractObject()
 		assertNoError(t, err)
 		assertDeepEqual(t, got, expected)
@@ -913,7 +913,7 @@ func TestMergeObjects(t *testing.T) {
 		new := Object{"b": Object{"e": Int(1)}, "c": Object{"e": Int(1)}}
 		expected := Object{
 			"b": &valueWithAlternative{value: substitution, alternative: Object{"e": Int(1)}},
-			"c": Object{"e": Int(1)},
+			"c": &valueWithAlternative{value: null, alternative: Object{"e": Int(1)}},
 		}
 		mergeObjects(existing, new)
 		assertDeepEqual(t, existing, expected)
@@ -932,6 +932,21 @@ func TestMergeObjects(t *testing.T) {
 		}
 		mergeObjects(existing, new)
 		assertDeepEqual(t, existing, expected)
+	})
+
+	t.Run("merge into an object that overrides a non-object value, and not modify it in mergedObject", func(t *testing.T) {
+		overriding := func(object Object) Object {
+			return Object{"b": &valueWithAlternative{value: null, alternative: object}}
+		}
+		existing := overriding(Object{"e": Int(5)})
+		new := Object{"b": Object{"f": Int(1)}}
+
+		got := mergedObject(existing, new)
+		assertDeepEqual(t, got, overriding(Object{"e": Int(5), "f": Int(1)}))
+		assertDeepEqual(t, existing, overriding(Object{"e": Int(5)}))
+
+		mergeObjects(existing, new)
+		assertDeepEqual(t, existing, got)
 	})
 }
 
@@ -1903,6 +1918,64 @@ func TestDuplicateKeysWithSubstitutions(t *testing.T) {
 	})
 }
 
+func TestObjectsAfterOtherValuesOfTheKey(t *testing.T) {
+	const xy = "\nx { c { d { e = 1 }, f { e = 1 } }, k = 3 }\ny { n = 4 }"
+
+	for input, want := range map[string]Object{
+		"b { c { d = 1 }, k = 3 }\nb { c = null, c { m = 2 } }":             {"c": Object{"m": Int(2)}, "k": Int(3)},
+		"b { c { d = 1 } }\nb { c = 5, c { m = 2 } }\nb { c { n = 4 } }":    {"c": Object{"m": Int(2), "n": Int(4)}},
+		"b { c { d { e = 1 } } }\nb { c { d = [1], d { m = 2 } } }":         {"c": Object{"d": Object{"m": Int(2)}}},
+		"b { a { d = 1 } }\nb { include \"testdata/a.conf\", a { m = 2 } }": {"a": Object{"m": Int(2)}},
+		"b = { c { d = 1 } } { c = null, c { m = 2 } }":                     {"c": Object{"m": Int(2)}},
+
+		"b = ${x} { c = null, c { m = 2 } }" + xy:                                               {"c": Object{"m": Int(2)}, "k": Int(3)},
+		"b = ${x} { n = 4 } { c = null, c { m = 2 } }" + xy:                                     {"c": Object{"m": Int(2)}, "k": Int(3), "n": Int(4)},
+		"b = ${x}\nb { c = null, c { m = 2 } }" + xy:                                            {"c": Object{"m": Int(2)}, "k": Int(3)},
+		"b = ${x}\nb { n = 4 } { c = null, c { m = 2 } }" + xy:                                  {"c": Object{"m": Int(2)}, "k": Int(3), "n": Int(4)},
+		"b = ${x}\nb { c { n = 4 } }\nb { c = null, c { m = 2 } }" + xy:                         {"c": Object{"m": Int(2)}, "k": Int(3)},
+		"b = ${x}\nb = ${?nonExisting} { c = null, c { m = 2 } }" + xy:                          {"c": Object{"m": Int(2)}, "k": Int(3)},
+		"a = ${x}\na { c = null, c { m = 2 } }\nb = ${a}\nb { c { n = 4 } }" + xy:               {"c": Object{"m": Int(2), "n": Int(4)}, "k": Int(3)},
+		"a { b { c { n = 4 } } }\na { b = ${x}, b { c = null, c { m = 2 } } }\nb = ${a.b}" + xy: {"c": Object{"m": Int(2)}, "k": Int(3)},
+
+		"b = ${x}\nb { c = ${y}, c { d = null, d { m = 2 } } }" + xy:                                         {"c": Object{"d": Object{"m": Int(2)}, "f": Object{"e": Int(1)}, "n": Int(4)}, "k": Int(3)},
+		"b = ${x}\nb { c { d = null, d { m = 2 } }, c = ${y} }" + xy:                                         {"c": Object{"d": Object{"m": Int(2)}, "f": Object{"e": Int(1)}, "n": Int(4)}, "k": Int(3)},
+		"b = ${x}\nb = { c { d = null, d { m = 2 } } } ${?nonExisting} { c { f = null, f { m = 2 } } }" + xy: {"c": Object{"d": Object{"m": Int(2)}, "f": Object{"m": Int(2)}}, "k": Int(3)},
+		"b = ${x}\nb = { c = null, c { m = 2 } } ${?nonExisting} { c { d = null, d { n = 4 } } }" + xy:       {"c": Object{"d": Object{"n": Int(4)}, "m": Int(2)}, "k": Int(3)},
+
+		// a self-reference in the new definition finds the earlier object
+		"b = ${x}\nb = ${b} { c = null, c { m = ${b.c.d.e} } }" + xy: {"c": Object{"m": Int(1)}, "k": Int(3)},
+		// ${x.k} is not an object, so nothing of { d = null, d { m = 2 } } is left
+		"b = ${y}\nb { c { d = null, d { m = 2 } }, c = ${x.k}, c { m = 2 } }" + xy: {"c": Object{"m": Int(2)}, "n": Int(4)},
+	} {
+		t.Run("not merge an object into the earlier ones if the key has another value in between: "+input, func(t *testing.T) {
+			got, err := ParseString(input)
+			assertNoError(t, err)
+			assertDeepEqual(t, got.GetObject("b"), want)
+		})
+	}
+
+	merged := Object{"c": Object{"d": Object{"e": Int(1)}, "f": Object{"e": Int(1)}, "m": Int(2), "n": Int(4)}, "k": Int(3)}
+
+	for input, want := range map[string]Object{
+		"b = ${x}\nb { c = ${y}, c { m = 2 } }" + xy:                   merged,
+		"b = ${x}\nb { c { m = 2 }, c = ${y} }" + xy:                   merged,
+		"b { c { m = 2 } }\nb = ${a}\na { c = null, c { n = 4 } }":     {"c": Object{"m": Int(2), "n": Int(4)}},
+		"b = ${a} { k { m = 2 } }\na { k = 3, c = null, c { n = 4 } }": {"c": Object{"n": Int(4)}, "k": Object{"m": Int(2)}},
+	} {
+		t.Run("merge an object into the earlier ones if the key has no other value in between: "+input, func(t *testing.T) {
+			got, err := ParseString(input)
+			assertNoError(t, err)
+			assertDeepEqual(t, got.GetObject("b"), want)
+		})
+	}
+
+	t.Run("find the replaced keys of an object in each place of the object", func(t *testing.T) {
+		object := Object{"c": &valueWithAlternative{value: null, alternative: Object{"m": Int(2)}}}
+		got := resetsOf(Object{"a": object, "b": object})
+		assertDeepEqual(t, got, Object{"a": Object{"c": null}, "b": Object{"c": null}})
+	})
+}
+
 func TestSubstitutionPathsThroughUnresolvedValues(t *testing.T) {
 	// the inputs are parsed repeatedly, as the result must not depend on the random order of the map iteration
 	parseRepeatedly := func(t *testing.T, input string, expected *Config) {
@@ -1959,6 +2032,22 @@ func TestSubstitutionPathsThroughUnresolvedValues(t *testing.T) {
 
 	t.Run("omit an optional path that goes through an object overridden with a non-object value", func(t *testing.T) {
 		parseRepeatedly(t, "a = { c = 1 }\na = ${s}\ns = str\nx = ${?a.c}", &Config{Object{"a": String("str"), "s": String("str")}})
+	})
+
+	t.Run("omit an optional path that goes through an object that another value and then a new object replaced", func(t *testing.T) {
+		x := Object{"c": Object{"d": Int(1)}, "k": Int(3)}
+		found := Array{Object{"m": Int(2)}, Int(2), Int(3)}
+
+		parseRepeatedly(t, "x { c { d = 1 }, k = 3 }\nb = ${x}\nb { c = null, c { m = 2 }, r = [${b.c}, ${b.c.m}, ${?b.c.d}, ${b.k}] }", &Config{Object{
+			"x": x, "b": Object{"c": Object{"m": Int(2)}, "k": Int(3), "r": found},
+		}})
+		parseRepeatedly(t, "x { c { d = 1 }, k = 3 }\nb = ${x} { c = null, c { m = 2 } }\nr = [${b.c}, ${b.c.m}, ${?b.c.d}, ${b.k}]", &Config{Object{
+			"x": x, "b": Object{"c": Object{"m": Int(2)}, "k": Int(3)}, "r": found,
+		}})
+		parseRepeatedly(t, "x { c { d = 1 }, k = 3 }\nb = ${x} { c = null, c { m = 2 } } ${y}\nr = ${b.c}\ny { c { n = 4 } }", &Config{Object{
+			"x": x, "y": Object{"c": Object{"n": Int(4)}},
+			"b": Object{"c": Object{"m": Int(2), "n": Int(4)}, "k": Int(3)}, "r": Object{"m": Int(2), "n": Int(4)},
+		}})
 	})
 
 	t.Run("resolve an optional path through a substitution inside an array", func(t *testing.T) {
@@ -2043,6 +2132,12 @@ func TestValuesReferredToMoreThanOnce(t *testing.T) {
 					var unresolved *Config
 					if unresolved, err = ParseStringUnresolved("a = 1\na = ${a40}"); err == nil {
 						_, err = unresolved.WithFallback(config).Resolve()
+					}
+				}
+				if err == nil {
+					var unresolved *Config
+					if unresolved, err = ParseStringUnresolved("a40 = ${?nonExisting}"); err == nil {
+						_, err = config.WithFallback(unresolved).Resolve()
 					}
 				}
 				done <- err

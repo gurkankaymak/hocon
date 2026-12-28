@@ -625,17 +625,36 @@ func rawString(value Value) string {
 // an unresolved optional alternative keeps the original value, an alternative that resolves to an object
 // is merged into the original value if that resolves to an object too, any other alternative overrides it
 type valueWithAlternative struct {
-	value       Value
+	value       Value // null if the alternative is an object that overrides a value other than an object
 	alternative Value
+	resets      Value // the keys of the original value that the alternative is not merged into
 }
 
 func (s *valueWithAlternative) Type() Type { return valueWithAlternativeType }
 
 func (s *valueWithAlternative) String() string {
+	if object, ok := objectOf(s); ok {
+		return object.String()
+	}
+
 	return fmt.Sprintf("(%s | %s)", s.value, s.alternative.String())
 }
 
 func (s *valueWithAlternative) isConcatenable() bool { return false }
+
+// objectOf returns the given value as an object if it is one, also if it overrides a value other than an object
+func objectOf(value Value) (Object, bool) {
+	if v, ok := value.(*valueWithAlternative); ok && v.value == Value(null) {
+		value = v.alternative
+	}
+
+	object, ok := value.(Object)
+
+	return object, ok
+}
+
+// resetKeys are the resets of the next object of a concatenation (see resetsOf)
+type resetKeys struct{ Object }
 
 // Object represents an object node in the configuration tree
 type Object map[string]Value
@@ -693,12 +712,16 @@ func (o Object) find(path string) Value {
 			return nil
 		}
 
-		subObject, ok := value.(Object)
+		subObject, ok := objectOf(value)
 		if !ok {
 			return nil
 		}
 
 		object = subObject
+	}
+
+	if subObject, ok := objectOf(object[lastKey]); ok {
+		return subObject
 	}
 
 	return withoutText(object[lastKey])
@@ -761,7 +784,7 @@ func (c copies) copy(value Value) Value {
 
 		result = concat
 	case *valueWithAlternative:
-		return &valueWithAlternative{value: c.copy(v.value), alternative: c.copy(v.alternative)}
+		return &valueWithAlternative{value: c.copy(v.value), alternative: c.copy(v.alternative), resets: v.resets}
 	default:
 		return value
 	}
