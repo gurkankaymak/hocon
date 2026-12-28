@@ -1318,7 +1318,7 @@ func TestOmitUnresolvedOptionalSubstitutions(t *testing.T) {
 		}})
 	})
 
-	// the fields are resolved in the random order of the map iteration, so the inputs are parsed repeatedly
+	// the inputs are parsed repeatedly, as the result must not depend on the random order of the map iteration
 	for _, tc := range []struct {
 		name     string
 		input    string
@@ -1446,7 +1446,7 @@ func TestSelfReferentialSubstitutions(t *testing.T) {
 		assertDeepEqual(t, got, &Config{Object{"a": String("1 2")}})
 	})
 
-	// the fields are resolved in the random order of the map iteration, so the inputs are parsed repeatedly
+	// the inputs are parsed repeatedly, as the result must not depend on the random order of the map iteration
 	parseRepeatedly := func(t *testing.T, input string, expected *Config) {
 		t.Helper()
 		for i := 0; i < 50; i++ {
@@ -1537,8 +1537,112 @@ func TestSelfReferentialSubstitutions(t *testing.T) {
 
 	t.Run("return an error for a required self-reference of the first definition of a key", func(t *testing.T) {
 		got, err := ParseString("a = ${a} [1]\na = ${?a} [2]")
-		assertError(t, err, errors.New("could not resolve substitution: ${a} to a value"))
+		assertError(t, err, errors.New("detected substitution cycle: ${a}"))
 		assertNil(t, got)
+	})
+
+	t.Run("look back to the previous value of a field of an object that is defined again with a substitution", func(t *testing.T) {
+		parseRepeatedly(t, "v = { a += 1 }\nv = ${?nonExisting} { a += 2 }", &Config{Object{"v": Object{"a": Array{Int(1), Int(2)}}}})
+		parseRepeatedly(t, "v = { a = x }\nv = ${?nonExisting} { a = ${v.a}y }\nv = ${?nonExisting} { a = ${v.a}z }",
+			&Config{Object{"v": Object{"a": String("xyz")}}})
+		parseRepeatedly(t, "s = { t { l += 1 } }\ns = ${?nonExisting} { t { l += 2 } }",
+			&Config{Object{"s": Object{"t": Object{"l": Array{Int(1), Int(2)}}}}})
+		parseRepeatedly(t, "x = { b = 0 }\nv = { a = [1] }\nv = ${x} { a = ${v.a} [2] }\nv = ${x} { a = ${v.a} [3] }", &Config{Object{
+			"x": Object{"b": Int(0)},
+			"v": Object{"a": Array{Int(1), Int(2), Int(3)}, "b": Int(0)},
+		}})
+	})
+
+	t.Run("resolve the other references to a field that looks back in an object that is defined again with a substitution", func(t *testing.T) {
+		values := Array{Int(1), Int(2), Int(3)}
+		parseRepeatedly(t, "a = ${v.l}\nv = { l = [1], m = ${v.l} }\nv = ${?nonExisting} { l += 2 }\nv = ${?nonExisting} { l += 3 }\nw = ${v.l}",
+			&Config{Object{"a": values, "v": Object{"l": values, "m": values}, "w": values}})
+	})
+
+	t.Run("resolve the other references to a field whose first definition refers to itself", func(t *testing.T) {
+		path := Array{String("/bin")}
+		parseRepeatedly(t, "a = ${path}\nb = ${?path}\npath += \"/bin\"\nz = ${path}", &Config{Object{"a": path, "b": path, "path": path, "z": path}})
+	})
+
+	t.Run("not look back from a field to the value that a later object has for it", func(t *testing.T) {
+		parseRepeatedly(t, "v = { a = ${v.a} [1], a = ${?v.a} [2] }\nv = ${?nonExisting} { a = [3], a = [4] }",
+			&Config{Object{"v": Object{"a": Array{Int(4)}}}})
+		parseRepeatedly(t, "v = ${?nonExisting} { a += 1 }\nv.a += 2", &Config{Object{"v": Object{"a": Array{Int(2)}}}})
+	})
+
+	t.Run("resolve a self-reference to the object that contains the key to the object with the previous value of the key", func(t *testing.T) {
+		parseRepeatedly(t, "a = { k = 1, k = ${?a}, m = 2 }\nb = ${a}", &Config{Object{
+			"a": Object{"k": Object{"k": Int(1), "m": Int(2)}, "m": Int(2)},
+			"b": Object{"k": Object{"k": Int(1), "m": Int(2)}, "m": Int(2)},
+		}})
+		// the fields that are resolved before the object reach it through its key
+		parseRepeatedly(t, "a = ${?v.k}\nv = { k = 1, k = ${?v}, m = 2 }", &Config{Object{
+			"a": Object{"k": Int(1), "m": Int(2)},
+			"v": Object{"k": Object{"k": Int(1), "m": Int(2)}, "m": Int(2)},
+		}})
+		parseRepeatedly(t, "a = ${?v.o.k}\nv = { o = { k = 1, k = ${?v} }, m = 2 }", &Config{Object{
+			"a": Object{"o": Object{"k": Int(1)}, "m": Int(2)},
+			"v": Object{"o": Object{"k": Object{"o": Object{"k": Int(1)}, "m": Int(2)}}, "m": Int(2)},
+		}})
+		parseRepeatedly(t, "a = ${?v.o.k}\nv = { o = { k = 1, k = ${?v} }, o = ${?nonExisting} }", &Config{Object{
+			"a": Object{"o": Object{"k": Int(1)}},
+			"v": Object{"o": Object{"k": Object{"o": Object{"k": Int(1)}}}},
+		}})
+		parseRepeatedly(t, "a = ${?v.k}\nv = ${?nonExisting} { k = 1, k = ${?v} }", &Config{Object{
+			"a": Object{"k": Int(1)},
+			"v": Object{"k": Object{"k": Int(1)}},
+		}})
+		parseRepeatedly(t, "l = [{ k = 1, k = ${?l} }]", &Config{Object{"l": Array{Object{"k": Array{Object{"k": Int(1)}}}}}})
+	})
+
+	t.Run("resolve a self-reference through a concatenation of another field", func(t *testing.T) {
+		parseRepeatedly(t, "a = 1\na = ${b} 2\nb = ${a} 3", &Config{Object{"a": String("1 3 2"), "b": String("1 3")}})
+	})
+
+	t.Run("resolve optional substitutions that refer to each other in the order of the keys", func(t *testing.T) {
+		parseRepeatedly(t, "a = ${?b} 1\nb = ${?a} 2", &Config{Object{"a": String(" 2 1"), "b": String(" 2")}})
+		parseRepeatedly(t, "a = x ${?b}\nb = 9\nb = ${?a} y", &Config{Object{"a": String("x  y"), "b": String(" y")}})
+	})
+
+	t.Run("resolve the optional self-references in all of the definitions of a key", func(t *testing.T) {
+		parseRepeatedly(t, "a = ${?a}\na = ${?a} { b = 1 }\na = ${?a}", &Config{Object{"a": Object{"b": Int(1)}}})
+		parseRepeatedly(t, "a = ${?a.b}\na = ${?a.c}\na = ${?a.d}", &Config{Object{}})
+	})
+
+	t.Run("resolve a key with hundreds of definitions that refer to the previous one", func(t *testing.T) {
+		input, expected := "a = []", Array{}
+		for i := 0; i < 500; i++ {
+			input += fmt.Sprintf("\na += %d", i)
+			expected = append(expected, Int(i))
+		}
+
+		got, err := ParseString(input)
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": expected}})
+	})
+
+	t.Run("resolve an object that many of its fields refer to in linear time", func(t *testing.T) {
+		input := "a { b = 1, b = ${?a} }"
+		for i := 0; i < 100; i++ {
+			input += fmt.Sprintf("\na.k%d = ${?a}", i)
+		}
+
+		var got *Config
+
+		done := make(chan error, 1)
+		go func() {
+			var err error
+			got, err = ParseString(input)
+			done <- err
+		}()
+
+		select {
+		case err := <-done:
+			assertNoError(t, err)
+			assertDeepEqual(t, got, &Config{Object{"a": Object{"b": Object{"b": Int(1)}}}})
+		case <-time.After(10 * time.Second):
+			t.Fatal("parsing an object that 100 of its fields refer to did not finish in 10 seconds")
+		}
 	})
 }
 
@@ -1708,7 +1812,7 @@ func TestDuplicateKeysWithSubstitutions(t *testing.T) {
 }
 
 func TestSubstitutionPathsThroughUnresolvedValues(t *testing.T) {
-	// the fields are resolved in the random order of the map iteration, so the inputs are parsed repeatedly
+	// the inputs are parsed repeatedly, as the result must not depend on the random order of the map iteration
 	parseRepeatedly := func(t *testing.T, input string, expected *Config) {
 		t.Helper()
 		for i := 0; i < 50; i++ {
@@ -1841,6 +1945,13 @@ func TestValuesReferredToMoreThanOnce(t *testing.T) {
 				config, err := ParseString(input)
 				if err == nil {
 					_, err = config.WithFallback(config).Resolve()
+				}
+				if err == nil {
+					// a is resolved first, and looks back to its previous value while the chain is resolved
+					var unresolved *Config
+					if unresolved, err = ParseStringUnresolved("a = 1\na = ${a40}"); err == nil {
+						_, err = unresolved.WithFallback(config).Resolve()
+					}
 				}
 				done <- err
 			}()

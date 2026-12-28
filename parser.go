@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"text/scanner"
@@ -194,7 +195,10 @@ func resolveSubstitutions(root Object, valueOptional ...Value) error {
 
 // resolution is the state of the resolution of the substitutions of a configuration tree
 type resolution struct {
-	visitedPaths map[string]bool // the paths of the substitutions that are being resolved (see visit)
+	lookBacks map[*valueWithAlternative]bool // the keys that refer to their previous values at the moment (see lookBack)
+	// the substitutions that are being resolved, and the ids of the arrays, objects and concatenations that are (see
+	// containerIDOf), with the number of the keys that referred to their previous values when each was reached (see visit)
+	visited map[interface{}]int
 	// the arrays, objects and concatenations whose substitutions are all resolved (see containerIDOf), a value that
 	// more than one substitution refers to is not walked again for each of them, which would take exponential time for
 	// a chain of such values, e.g. "a1 = [${a0}, ${a0}]", "a2 = [${a1}, ${a1}]" and so on
@@ -202,7 +206,11 @@ type resolution struct {
 }
 
 func newResolution() *resolution {
-	return &resolution{visitedPaths: map[string]bool{}, resolved: map[containerID]Value{}}
+	return &resolution{
+		lookBacks: map[*valueWithAlternative]bool{},
+		visited:   map[interface{}]int{},
+		resolved:  map[containerID]Value{},
+	}
 }
 
 func resolveAcyclicSubstitutions(root Object, r *resolution, valueOptional ...Value) error {
@@ -211,13 +219,6 @@ func resolveAcyclicSubstitutions(root Object, r *resolution, valueOptional ...Va
 		value = root
 	} else {
 		value = valueOptional[0]
-	}
-
-	id, isContainer := containerIDOf(value)
-	if isContainer {
-		if _, resolved := r.resolved[id]; resolved {
-			return nil
-		}
 	}
 
 	switch v := value.(type) {
@@ -236,18 +237,22 @@ func resolveAcyclicSubstitutions(root Object, r *resolution, valueOptional ...Va
 			}
 		}
 	case Object:
-		for key, value := range v {
-			err := processSubstitution(root, value, r, func(foundValue Value) { v[key] = foundValue })
+		// in a fixed order, as the values of the substitutions in a cycle depend on the one that is resolved first
+		keys := make([]string, 0, len(v))
+		for key := range v {
+			keys = append(keys, key)
+		}
+
+		sort.Strings(keys)
+
+		for _, key := range keys {
+			err := processSubstitution(root, v[key], r, func(foundValue Value) { v[key] = foundValue })
 			if err != nil {
 				return err
 			}
 		}
 	default:
 		return invalidValueError("substitutions are only allowed in field values and array elements", 0, 0)
-	}
-
-	if isContainer {
-		r.resolved[id] = value
 	}
 
 	return nil
@@ -266,6 +271,13 @@ func processSubstitution(root Object, value Value, r *resolution, resolveFunc fu
 		return nil
 	}
 
+	if d, ok := value.(definition); ok {
+		defer r.lookBack(d.key)()
+
+		resolveFunc(d.Value)
+		return processSubstitution(root, d.Value, r, resolveFunc)
+	}
+
 	if valueType := value.Type(); valueType == SubstitutionType {
 		processed, err := processSubstitutionType(root, value.(*Substitution), r)
 		if err != nil {
@@ -276,8 +288,51 @@ func processSubstitution(root Object, value Value, r *resolution, resolveFunc fu
 	} else if valueType == valueWithAlternativeType {
 		return processValueWithAlternative(root, value.(*valueWithAlternative), r, resolveFunc)
 	} else if valueType == ObjectType || valueType == ArrayType || valueType == ConcatenationType {
-		return resolveAcyclicSubstitutions(root, r, value)
+		return resolveContainer(root, value, r, resolveFunc)
 	}
+
+	return nil
+}
+
+// resolveContainer resolves the substitutions in the given array, object or concatenation, in place. If a key inside it
+// refers to its previous value at the moment (see lookBack) the container has another value for the reference that
+// reached it, which is resolved in a copy, e.g. a is { k = 1 } for ${?a} in "a = { k = 1, k = ${?a} }", which makes a
+// { k = { k = 1 } }. A container that is reached again from inside itself without such a key is a cycle.
+func resolveContainer(root Object, container Value, r *resolution, resolveFunc func(value Value)) error {
+	id, ok := containerIDOf(container)
+	if !ok {
+		return nil // it is empty
+	}
+
+	if _, resolved := r.resolved[id]; resolved {
+		return nil
+	}
+
+	looksBack := r.looksBackIn(container)
+
+	if _, isInsideItself := r.visited[id]; isInsideItself && !looksBack {
+		return &cycleError{}
+	}
+
+	done, ok := r.visit(id)
+	if !ok {
+		return &cycleError{}
+	}
+
+	defer done()
+
+	if looksBack {
+		container = shallowCopy(container)
+	}
+
+	if err := resolveAcyclicSubstitutions(root, r, container); err != nil {
+		return err
+	}
+
+	id, _ = containerIDOf(container) // a copy has another id
+	r.resolved[id] = container
+
+	resolveFunc(container)
 
 	return nil
 }
@@ -287,23 +342,14 @@ func processSubstitution(root Object, value Value, r *resolution, resolveFunc fu
 // if it resolves to an object it is merged into the original value when that resolves to an object too,
 // otherwise it overrides the original value, which is not resolved
 func processValueWithAlternative(root Object, withAlternative *valueWithAlternative, r *resolution, resolveFunc func(value Value)) error {
-	if previous, done, ok := previousForSelfReference(withAlternative); ok {
-		defer done()
-
+	if previous, ok := r.previousForSelfReference(withAlternative); ok {
 		resolveFunc(previous)
 		return processSubstitution(root, previous, r, resolveFunc)
 	}
 
-	alternative := withAlternative.alternative
+	alternative := newDefinition(withAlternative)
 
-	if isSelfReferentialPosition(alternative) {
-		withAlternative.state = resolvingAlternative
-	}
-
-	err := processSubstitution(root, alternative, r, func(v Value) { alternative = v })
-	withAlternative.state = notResolving
-
-	if err != nil {
+	if err := processSubstitution(root, alternative, r, func(v Value) { alternative = v }); err != nil {
 		return err
 	}
 
@@ -332,46 +378,97 @@ func processValueWithAlternative(root Object, withAlternative *valueWithAlternat
 	return nil
 }
 
-// resolutionState is the state of a value with alternative during the resolution, to resolve the self-references
-// in its alternative (a key that refers to itself in its new definition, e.g. "path = ${path} [/usr/bin]") to the
-// previous value of the key, as the hocon spec defines. A key defined more than once has a chain of values with
-// alternative (the value of each one is the previous definition), a reference that reaches the key while one of
-// them is not idle refers to the previous value of that one, skipping the later definitions of the key.
-type resolutionState int
+// lookBack makes the references to the given key refer to its previous value until the returned function is called, to
+// resolve the self-references in its new definition (a key that refers to itself, e.g. "path = ${path} [/usr/bin]") as
+// the hocon spec defines. It does nothing if the key is nil, or already looks back.
+func (r *resolution) lookBack(key *valueWithAlternative) (done func()) {
+	if key == nil || r.lookBacks[key] {
+		return func() {}
+	}
 
-const (
-	notResolving         resolutionState = iota
-	resolvingAlternative                 // a reference that reaches the key refers to the previous value of this definition
-	resolvingPrevious                    // that previous value is being resolved, or looked into, for such a reference
-)
+	r.lookBacks[key] = true
 
-// selfReferenced returns the value with alternative of the given chain of definitions of a key (see resolutionState)
-// that a reference reaching the key refers to the previous value of, nil if the reference is not a self-reference
-func selfReferenced(withAlternative *valueWithAlternative) *valueWithAlternative {
-	for current := withAlternative; current != nil; current, _ = current.value.(*valueWithAlternative) {
-		if current.state != notResolving {
-			return current
+	return func() { delete(r.lookBacks, key) }
+}
+
+// looksBackIn reports whether a key inside the given value refers to its previous value at the moment (see lookBack)
+func (r *resolution) looksBackIn(value Value) bool {
+	return len(r.lookBacks) > 0 && r.looksBackInAny(map[containerID]bool{}, value)
+}
+
+// looksBackInAny is looksBackIn for more than one value, it checks each array, object or concatenation once, as the values
+// can share them (see containerIDOf)
+func (r *resolution) looksBackInAny(checked map[containerID]bool, values ...Value) bool {
+	for _, value := range values {
+		if id, ok := containerIDOf(value); ok {
+			if _, resolved := r.resolved[id]; resolved || checked[id] {
+				continue
+			}
+
+			checked[id] = true
+		}
+
+		switch v := value.(type) {
+		case Object:
+			for _, element := range v {
+				if r.looksBackInAny(checked, element) {
+					return true
+				}
+			}
+		case Array:
+			if r.looksBackInAny(checked, v...) {
+				return true
+			}
+		case concatenation:
+			if r.looksBackInAny(checked, v...) {
+				return true
+			}
+		case *valueWithAlternative:
+			if r.lookBacks[v] || r.looksBackInAny(checked, v.value, v.alternative) {
+				return true
+			}
 		}
 	}
 
-	return nil
+	return false
 }
 
 // previousForSelfReference returns the previous value of the key that a reference reaching the given value with
-// alternative refers to, if it is a self-reference, and the function to call when done with that previous value
-func previousForSelfReference(withAlternative *valueWithAlternative) (Value, func(), bool) {
-	target := selfReferenced(withAlternative)
-	if target == nil {
-		return nil, nil, false
+// alternative refers to, if it is a self-reference. A key defined more than once has a chain of values with alternative
+// (the value of each one is the previous definition), the reference refers to the previous value of the earliest one
+// that looks back, skipping the later definitions of the key. It is returned directly, as going through the ones that
+// look back one by one would take a deep stack for a key with hundreds of definitions.
+func (r *resolution) previousForSelfReference(withAlternative *valueWithAlternative) (previous Value, ok bool) {
+	if len(r.lookBacks) == 0 {
+		return nil, false
 	}
 
-	if target.state == resolvingPrevious {
-		return target.value, func() {}, true
+	for current := withAlternative; current != nil; current, _ = current.value.(*valueWithAlternative) {
+		if r.lookBacks[current] {
+			previous, ok = current.value, true
+		}
 	}
 
-	target.state = resolvingPrevious
+	return previous, ok
+}
 
-	return target.value, func() { target.state = resolvingAlternative }, true
+// definition is a value in one of the definitions of a key: the new value of a key that is defined again, or a value
+// that lookupPath found inside it. The key also looks back to its previous value (see lookBack) while the found value is
+// resolved, which is after the lookup, e.g. while ${?v.a} [2] is resolved for w in "v = { a = [1] }",
+// "v = ${?x} { a = ${?v.a} [2] }" and "w = ${v.a}", as ${?v.a} would refer to the definition it is in otherwise.
+type definition struct {
+	Value
+	key *valueWithAlternative // nil if no key looks back
+}
+
+// newDefinition returns the alternative of the given value with alternative, in which the references to the key look
+// back to its previous value if they are self-references
+func newDefinition(withAlternative *valueWithAlternative) Value {
+	if isSelfReferentialPosition(withAlternative.alternative) {
+		return definition{Value: withAlternative.alternative, key: withAlternative}
+	}
+
+	return definition{Value: withAlternative.alternative}
 }
 
 // isSelfReferentialPosition reports whether a reference to the key in the given new value of the key is a
@@ -384,54 +481,6 @@ func isSelfReferentialPosition(alternative Value) bool {
 	default:
 		return false
 	}
-}
-
-// selfReferenceKind is what a reference is when the key it refers to is being resolved
-type selfReferenceKind int
-
-const (
-	notSelfReference             selfReferenceKind = iota // a cycle
-	selfReference                                         // it refers to the previous value of the key
-	selfReferenceWithoutPrevious                          // it is in the first definition of the key, which has none
-)
-
-// selfReferenceOf returns what a reference with the given keys is: a self-reference if the path goes, through objects,
-// to a value with alternative whose alternative is being resolved (a reference to the key from its new definition,
-// which refers to the previous value of the key), and one without a previous value if it goes to the first definition
-// of the key while that is being resolved as the previous value of a later one, e.g. ${?a} in "a = ${?a} [1]" for the
-// later "a = ${?a} [2]", which is undefined there. A reference inside an object of that definition is a cycle.
-func selfReferenceOf(root Object, keys []string) selfReferenceKind {
-	var value Value = root
-	throughPrevious := false
-
-	for _, key := range keys {
-		object, ok := value.(Object)
-		if !ok {
-			return notSelfReference
-		}
-
-		value, throughPrevious = object[key], false
-
-		// a previous value that is already being resolved may itself be another chain of definitions
-		for withAlternative, ok := value.(*valueWithAlternative); ok; withAlternative, ok = value.(*valueWithAlternative) {
-			target := selfReferenced(withAlternative)
-			if target == nil {
-				return notSelfReference
-			}
-
-			if target.state == resolvingAlternative {
-				return selfReference
-			}
-
-			value, throughPrevious = target.value, true
-		}
-	}
-
-	if throughPrevious && isSelfReferentialPosition(value) {
-		return selfReferenceWithoutPrevious
-	}
-
-	return notSelfReference
 }
 
 // isObjectValue reports whether the given resolved value is an object, or a concatenation
@@ -451,22 +500,16 @@ func isObjectValue(value Value) bool {
 }
 
 func processSubstitutionType(root Object, substitution *Substitution, r *resolution) (Value, error) {
-	marked, err := visit(root, r.visitedPaths, substitution)
-	if err == errNoPreviousValue {
-		return nil, noPreviousValue(substitution)
+	done, ok := r.visit(substitution)
+	if !ok {
+		return nil, &cycleError{substitution: substitution}
 	}
 
-	if err != nil {
-		return nil, err
-	}
+	defer done()
 
-	foundValue, err := lookupPath(root, root, substitution.pathKeys(), r.visitedPaths)
+	foundValue, err := lookupPath(root, root, substitution.pathKeys(), r)
 	if err == nil && foundValue != nil {
 		err = processSubstitution(root, foundValue, r, func(v Value) { foundValue = v })
-	}
-
-	if marked {
-		delete(r.visitedPaths, substitution.path)
 	}
 
 	if err != nil {
@@ -496,42 +539,31 @@ func processSubstitutionType(root Object, substitution *Substitution, r *resolut
 	return nil, nil
 }
 
-// visit marks the path of the given substitution as being resolved and reports whether it did: a path that already is
-// being resolved is a cycle, unless it is a self-reference (see selfReferenceOf), which refers to another value
-func visit(root Object, visitedPaths map[string]bool, substitution *Substitution) (bool, error) {
-	if _, ok := visitedPaths[substitution.path]; !ok {
-		visitedPaths[substitution.path] = true
-		return true, nil
+// visit marks the given substitution, or id of an array, object or concatenation, as being resolved until the returned
+// function is called. It returns false for one that already is being resolved, which is a cycle, unless more keys refer
+// to their previous values now (see lookBack), as it can have another value then, e.g. ${b} refers to 1 when it is
+// reached again through ${a} in "a = ${b}", "b = 1" and "b = ${a}".
+func (r *resolution) visit(id interface{}) (done func(), ok bool) {
+	lookBacks, isInsideItself := r.visited[id]
+	if isInsideItself && lookBacks == len(r.lookBacks) {
+		return nil, false
 	}
 
-	switch selfReferenceOf(root, substitution.pathKeys()) {
-	case selfReference:
-		return false, nil
-	case selfReferenceWithoutPrevious:
-		return false, errNoPreviousValue
-	}
+	r.visited[id] = len(r.lookBacks)
 
-	return false, &cycleError{substitution: substitution}
+	return func() {
+		if isInsideItself {
+			r.visited[id] = lookBacks
+		} else {
+			delete(r.visited, id)
+		}
+	}, true
 }
 
-// errNoPreviousValue is the error of visit for a self-reference without a previous value (see selfReferenceOf)
-var errNoPreviousValue = errors.New("no previous value")
-
-// noPreviousValue returns the error of the given substitution for a self-reference without a previous value, which is
-// undefined: no error for an optional substitution, without the fallback to the environment variable as in the
-// Lightbend config library, and an error for a required one
-func noPreviousValue(substitution *Substitution) error {
-	if substitution.optional {
-		return nil
-	}
-
-	return errors.New("could not resolve substitution: " + substitution.String() + " to a value")
-}
-
-// cycleError is the error of a substitution whose path is already being resolved (a cycle), it is handled by the
-// substitution whose lookup reached it (see handleCycle)
+// cycleError is the error of a substitution, or an array, object or concatenation, that is already being resolved (a
+// cycle), it is handled by the substitution whose lookup reached it (see handleCycle)
 type cycleError struct {
-	substitution *Substitution
+	substitution *Substitution // nil for the other values, handleCycle sets it to the substitution that reached the value
 }
 
 func (e *cycleError) Error() string {
@@ -552,6 +584,10 @@ func handleCycle(substitution *Substitution, err error) error {
 		return nil
 	}
 
+	if cycle.substitution == nil {
+		cycle.substitution = substitution
+	}
+
 	return errors.New(cycle.Error())
 }
 
@@ -564,60 +600,52 @@ func handleCycle(substitution *Substitution, err error) error {
 //   - the object parts of a concatenation are searched as they are merged after the resolution
 //
 // when more than one value is found at the keys, the later values override (or merge into) the earlier ones
-func lookupPath(root Object, value Value, keys []string, visitedPaths map[string]bool) (Value, error) {
+func lookupPath(root Object, value Value, keys []string, r *resolution) (Value, error) {
 	if len(keys) == 0 || value == nil {
 		return value, nil
 	}
 
 	switch v := value.(type) {
 	case Object:
-		return lookupPath(root, v[keys[0]], keys[1:], visitedPaths)
+		return lookupPath(root, v[keys[0]], keys[1:], r)
 	case *Substitution:
 		if v == nil { // undefined, see processSubstitution
 			return nil, nil
 		}
 
-		marked, err := visit(root, visitedPaths, v)
-		if err == errNoPreviousValue {
-			return nil, noPreviousValue(v)
+		done, ok := r.visit(v)
+		if !ok {
+			return nil, &cycleError{substitution: v}
 		}
 
-		if err != nil {
-			return nil, err
-		}
+		defer done()
 
-		if marked {
-			defer delete(visitedPaths, v.path)
-		}
-
-		target, kind, err := substitutionTarget(root, v, visitedPaths)
+		target, kind, err := substitutionTarget(root, v, r)
 		if err != nil || kind != objectValue {
 			return nil, handleCycle(v, err)
 		}
 
-		found, err := lookupPath(root, target, keys, visitedPaths)
+		found, err := lookupPath(root, target, keys, r)
 		if err != nil {
 			return nil, handleCycle(v, err)
 		}
 
 		return found, nil
 	case *valueWithAlternative:
-		if previous, done, ok := previousForSelfReference(v); ok {
-			defer done()
-
-			return lookupPath(root, previous, keys, visitedPaths)
+		if previous, ok := r.previousForSelfReference(v); ok {
+			return lookupPath(root, previous, keys, r)
 		}
 
-		kind, err := alternativeKindOf(root, v, visitedPaths)
+		kind, err := kindOf(root, newDefinition(v), r)
 		if err != nil {
 			return nil, err
 		}
 
 		switch kind {
 		case undefinedValue:
-			return lookupPath(root, v.value, keys, visitedPaths)
+			return lookupPath(root, v.value, keys, r)
 		case objectValue:
-			return lookupValueWithObjectAlternative(root, v, keys, visitedPaths)
+			return lookupValueWithObjectAlternative(root, v, keys, r)
 		default:
 			return nil, nil // the alternative overrides the original value with a value that has no keys
 		}
@@ -625,26 +653,42 @@ func lookupPath(root Object, value Value, keys []string, visitedPaths map[string
 		var found Value
 
 		for _, element := range v {
-			elementValue, err := lookupPath(root, element, keys, visitedPaths)
+			elementValue, err := lookupPath(root, element, keys, r)
 			if err != nil {
 				return nil, err
 			}
 
-			if elementValue == nil {
-				continue
-			}
-
-			if found == nil {
-				found = elementValue
-			} else {
-				found = &valueWithAlternative{value: found, alternative: elementValue}
-			}
+			found = overriddenBy(found, elementValue)
 		}
 
 		return found, nil
+	case definition:
+		defer r.lookBack(v.key)()
+
+		found, err := lookupPath(root, v.Value, keys, r)
+		if err != nil || found == nil {
+			return nil, err
+		}
+
+		return definition{Value: found, key: v.key}, nil
 	default:
 		return nil, nil // a value other than an object has no keys
 	}
+}
+
+// overriddenBy returns the value at a path that has the given values in two definitions of a key on the path, or in two
+// objects of a concatenation: the later one overrides, or is merged into, the earlier one. Either of them can be nil.
+func overriddenBy(earlier, later Value) Value {
+	if earlier == nil {
+		return later
+	}
+
+	if later == nil {
+		return earlier
+	}
+
+	// wrapped, as they are not two definitions of one key, the later one does not look back to the earlier one
+	return &valueWithAlternative{value: definition{Value: earlier}, alternative: definition{Value: later}}
 }
 
 // valueKind is what a value resolves to, as far as looking into it is concerned
@@ -657,7 +701,7 @@ const (
 )
 
 // kindOf returns what the given value resolves to, following its substitutions without resolving it
-func kindOf(root Object, value Value, visitedPaths map[string]bool) (valueKind, error) {
+func kindOf(root Object, value Value, r *resolution) (valueKind, error) {
 	switch v := value.(type) {
 	case nil:
 		return undefinedValue, nil
@@ -668,43 +712,39 @@ func kindOf(root Object, value Value, visitedPaths map[string]bool) (valueKind, 
 			return undefinedValue, nil
 		}
 
-		marked, err := visit(root, visitedPaths, v)
-		if err == errNoPreviousValue {
-			return undefinedValue, noPreviousValue(v)
+		done, ok := r.visit(v)
+		if !ok {
+			return undefinedValue, &cycleError{substitution: v}
 		}
 
-		if err != nil {
-			return undefinedValue, err
-		}
+		defer done()
 
-		if marked {
-			defer delete(visitedPaths, v.path)
-		}
-
-		_, kind, err := substitutionTarget(root, v, visitedPaths)
+		_, kind, err := substitutionTarget(root, v, r)
 		if err != nil {
 			return undefinedValue, handleCycle(v, err)
 		}
 
 		return kind, nil
 	case *valueWithAlternative:
-		if previous, done, ok := previousForSelfReference(v); ok {
-			defer done()
-
-			return kindOf(root, previous, visitedPaths)
+		if previous, ok := r.previousForSelfReference(v); ok {
+			return kindOf(root, previous, r)
 		}
 
-		kind, err := alternativeKindOf(root, v, visitedPaths)
+		kind, err := kindOf(root, newDefinition(v), r)
 		if err != nil || kind != undefinedValue {
 			return kind, err
 		}
 
-		return kindOf(root, v.value, visitedPaths)
+		return kindOf(root, v.value, r)
+	case definition:
+		defer r.lookBack(v.key)()
+
+		return kindOf(root, v.Value, r)
 	case concatenation:
 		kind := undefinedValue
 
 		for _, element := range v {
-			elementKind, err := kindOf(root, element, visitedPaths)
+			elementKind, err := kindOf(root, element, r)
 			if err != nil || elementKind == objectValue {
 				return elementKind, err
 			}
@@ -720,53 +760,33 @@ func kindOf(root Object, value Value, visitedPaths map[string]bool) (valueKind, 
 	}
 }
 
-// alternativeKindOf returns what the alternative of the given value with alternative resolves to, the self-references
-// in it refer to the previous value of the key (see processValueWithAlternative)
-func alternativeKindOf(root Object, withAlternative *valueWithAlternative, visitedPaths map[string]bool) (valueKind, error) {
-	if isSelfReferentialPosition(withAlternative.alternative) {
-		withAlternative.state = resolvingAlternative
-		defer func() { withAlternative.state = notResolving }()
-	}
-
-	return kindOf(root, withAlternative.alternative, visitedPaths)
-}
-
 // lookupValueWithObjectAlternative looks into a value with alternative whose alternative is an object, which is merged
 // into the original value: the later values found in the alternative override (or merge into) the ones in the original
 // value, the self-references in the alternative refer to the previous value of the key (see processValueWithAlternative)
-func lookupValueWithObjectAlternative(root Object, withAlternative *valueWithAlternative, keys []string, visitedPaths map[string]bool) (Value, error) {
-	found, err := lookupPath(root, withAlternative.value, keys, visitedPaths)
+func lookupValueWithObjectAlternative(root Object, withAlternative *valueWithAlternative, keys []string, r *resolution) (Value, error) {
+	found, err := lookupPath(root, withAlternative.value, keys, r)
 	if err != nil {
 		return nil, err
 	}
 
-	if isSelfReferentialPosition(withAlternative.alternative) {
-		withAlternative.state = resolvingAlternative
-		defer func() { withAlternative.state = notResolving }()
+	foundInAlternative, err := lookupPath(root, newDefinition(withAlternative), keys, r)
+	if err != nil {
+		return nil, err
 	}
 
-	foundInAlternative, err := lookupPath(root, withAlternative.alternative, keys, visitedPaths)
-	if err != nil || foundInAlternative == nil {
-		return found, err
-	}
-
-	if found == nil {
-		return foundInAlternative, nil
-	}
-
-	return &valueWithAlternative{value: found, alternative: foundInAlternative}, nil
+	return overriddenBy(found, foundInAlternative), nil
 }
 
 // substitutionTarget returns the value the given substitution refers to and what that resolves to: the value in the
 // configuration if it is defined there, otherwise the environment variable, and a missing required substitution is an
-// error. The caller marks the substitution path as visited.
-func substitutionTarget(root Object, substitution *Substitution, visitedPaths map[string]bool) (Value, valueKind, error) {
-	target, err := lookupPath(root, root, substitution.pathKeys(), visitedPaths)
+// error. The caller marks the substitution as visited.
+func substitutionTarget(root Object, substitution *Substitution, r *resolution) (Value, valueKind, error) {
+	target, err := lookupPath(root, root, substitution.pathKeys(), r)
 	if err != nil {
 		return nil, undefinedValue, err
 	}
 
-	kind, err := kindOf(root, target, visitedPaths)
+	kind, err := kindOf(root, target, r)
 	if err != nil || kind != undefinedValue {
 		return target, kind, err
 	}
@@ -774,7 +794,7 @@ func substitutionTarget(root Object, substitution *Substitution, visitedPaths ma
 	if substitution.prefix > 0 {
 		// the target is the substitution with the path from the root of the config (see Substitution.prefix)
 		unprefixed := substitution.unprefixed()
-		kind, err := kindOf(root, unprefixed, visitedPaths)
+		kind, err := kindOf(root, unprefixed, r)
 
 		return unprefixed, kind, err
 	}

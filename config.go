@@ -587,7 +587,6 @@ func rawString(value Value) string {
 type valueWithAlternative struct {
 	value       Value
 	alternative Value
-	state       resolutionState
 }
 
 func (s *valueWithAlternative) Type() Type { return valueWithAlternativeType }
@@ -734,6 +733,25 @@ func (c copies) copy(value Value) Value {
 	return result
 }
 
+// shallowCopy returns a copy of the given array, object or concatenation that has the same elements
+func shallowCopy(container Value) Value {
+	switch v := container.(type) {
+	case Object:
+		object := make(Object, len(v))
+		for key, element := range v {
+			object[key] = element
+		}
+
+		return object
+	case Array:
+		return append(Array(nil), v...)
+	case concatenation:
+		return append(concatenation(nil), v...)
+	default:
+		return container
+	}
+}
+
 // containerID identifies an array, object or concatenation of a configuration tree. They are references, the resolution
 // puts the value of a substitution in every place that refers to it, e.g. the value of a in both elements of
 // "b = [${a}, ${a}]", so a walk of a resolved tree handles each one once, as walking it again for each place takes
@@ -744,7 +762,8 @@ type containerID struct {
 }
 
 // containerIDOf returns the id of the given value, ok is false if it is not an array, object or concatenation, or if it
-// is empty. A map that has the id as a key must also keep the value, so that its memory is not reused for another value.
+// is empty. A map that has the id as a key for longer than the value is in use must also keep the value, so that its
+// memory is not reused for another value.
 func containerIDOf(value Value) (id containerID, ok bool) {
 	switch v := value.(type) {
 	case Object:
