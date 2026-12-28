@@ -165,7 +165,7 @@ func (c *Config) GetArrayE(path string) (Array, error) {
 }
 
 // GetIntSlice method finds the value at the given path and returns it as []int
-// returns nil if the value is not found, panics if the value is not an array of integers
+// returns nil if the value is not found, panics if the value is not an array or an element cannot be converted to an int
 func (c *Config) GetIntSlice(path string) []int {
 	slice, err := c.GetIntSliceE(path)
 	if err != nil && !errors.Is(err, ErrPathNotFound) {
@@ -176,7 +176,7 @@ func (c *Config) GetIntSlice(path string) []int {
 }
 
 // GetIntSliceE method finds the value at the given path and returns it as []int
-// returns an error if the value is not found or is not an array of integers
+// returns an error if the value is not found or is not an array, or if an element cannot be converted to an int
 func (c *Config) GetIntSliceE(path string) ([]int, error) {
 	arr, err := c.GetArrayE(path)
 	if err != nil {
@@ -275,9 +275,12 @@ func (c *Config) GetIntE(path string) (int, error) {
 	}
 }
 
-// intOf returns the value as an int if it is a whole number, also if it is written as a float, e.g. 10.0 or 1e3
+// intOf returns a whole number as an int, also if it is written as a float or a string, e.g. 1e3 or "10"
 func intOf(value Value) (int, bool) {
 	switch val := value.(type) {
+	case String:
+		intValue, err := intFromString(string(val))
+		return intValue, err == nil
 	case Int:
 		return int(val), true
 	case Float32:

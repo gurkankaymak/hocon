@@ -500,6 +500,21 @@ func TestGetIntSliceE(t *testing.T) {
 		assertError(t, err, errors.New("cannot parse value: 2.5 to int!"))
 		assertNil(t, got)
 	})
+
+	t.Run("convert the whole numbers in strings, e.g. from the environment", func(t *testing.T) {
+		t.Setenv("TEST_PORT", "8080")
+
+		config, err := ParseString(`a = ["1", 2, "3.0", ${TEST_PORT}], b = [1, "2.5"]`)
+		assertNoError(t, err)
+
+		got, err := config.GetIntSliceE("a")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, []int{1, 2, 3, 8080})
+
+		got, err = config.GetIntSliceE("b")
+		assertError(t, err, errors.New(`cannot parse value: "2.5" to int!`))
+		assertNil(t, got)
+	})
 }
 
 func TestGetStringSliceE(t *testing.T) {
