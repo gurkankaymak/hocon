@@ -2204,6 +2204,18 @@ func TestKeysWithoutValue(t *testing.T) {
 		assertNil(t, got)
 	})
 
+	for input, want := range map[string]error{
+		"a =":                 invalidValueError("expected a value, got: end of file", 1, 4),
+		"a.b +=":              invalidValueError("expected a value, got: end of file", 1, 7),
+		"a = 1\na = # todo\n": invalidValueError("expected a value, got: end of file", 3, 1),
+	} {
+		t.Run("return an error if a separator at the end of the file has no value: "+input, func(t *testing.T) {
+			got, err := ParseString(input)
+			assertError(t, err, want)
+			assertNil(t, got)
+		})
+	}
+
 	t.Run("return an error if a key is followed by a '+' without a '='", func(t *testing.T) {
 		got, err := ParseString("a + 1")
 		assertError(t, err, invalidKeyValueSeparatorError("a", "+", 1, 3))

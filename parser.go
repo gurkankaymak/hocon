@@ -1729,6 +1729,8 @@ func (p *parser) extractValue() (Value, error) {
 	}
 
 	switch p.currentRune {
+	case scanner.EOF:
+		return nil, invalidValueError("expected a value, got: end of file", p.scanner.Line, p.scanner.Column)
 	case scanner.Int:
 		if glued := p.glueAdjacent(token); glued != token {
 			if strings.HasPrefix(token, "-") && !isUnquotedString(glued[len(token):]) {
