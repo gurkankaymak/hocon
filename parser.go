@@ -2017,9 +2017,10 @@ func (p *parser) extractSubstitution() (*Substitution, error) {
 	return prefixed, nil
 }
 
+// consumeComment skips the characters of the comment, not its tokens, as a token can reach into the next line
 func (p *parser) consumeComment() {
-	for token := p.scanner.Peek(); token != '\n' && token != scanner.EOF && !strings.HasSuffix(p.scanner.TokenText(), "\n"); token = p.scanner.Peek() {
-		p.advance()
+	for next := p.scanner.Peek(); next != '\n' && next != scanner.EOF; next = p.scanner.Peek() {
+		p.scanner.Next()
 	}
 	p.advance()
 }

@@ -2023,6 +2023,20 @@ func TestValuesReferredToMoreThanOnce(t *testing.T) {
 }
 
 func TestComments(t *testing.T) {
+	for _, comment := range []string{"# comment ", "# comment\t", "# comment\r", "// comment \r", "# ", "#\r", "# it`s", "# it's ", "# say \"hi", "# x\ry = 1"} {
+		t.Run(fmt.Sprintf("parse the lines that follow the comment %q", comment), func(t *testing.T) {
+			got, err := ParseString(strings.ReplaceAll("#\na = 1 #\nb = [ #\n2, #\n3 #\n4]\nc { #\nd = #\n5\n}", "#", comment))
+			assertNoError(t, err)
+			assertDeepEqual(t, got, &Config{Object{"a": Int(1), "b": Array{Int(2), Int(3), Int(4)}, "c": Object{"d": Int(5)}}})
+		})
+	}
+
+	t.Run("parse a file with Windows line endings", func(t *testing.T) {
+		got, err := ParseString("# comment\r\na = 1 # comment\r\nb {\r\n  // comment\r\n  c = x y\r\n}\r\n")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": Int(1), "b": Object{"c": String("x y")}}})
+	})
+
 	t.Run("parse the object if a comment contains the '//' characters", func(t *testing.T) {
 		got, err := ParseString("key: {\n    # //\n    name: {\n        name: value\n    }\n}")
 		assertNoError(t, err)
