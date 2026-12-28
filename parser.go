@@ -42,6 +42,7 @@ type parser struct {
 	filepath                string
 	rootDir                 string   // directory of the top-level parsed file, the classpath() includes are resolved against it
 	lastText                string   // the text of the last number, boolean or duration extracted, which a concatenation uses
+	lastLine                int      // the line on which the token before the current one ends
 	path                    []string // the keys of the field whose value is being parsed
 	includePrefix           []string // the path of the object that the parsed file is included in
 }
@@ -166,6 +167,7 @@ func (p *parser) parseUnresolved() (*Config, error) {
 }
 
 func (p *parser) advance() {
+	p.lastLine = p.scanner.Pos().Line
 	p.currentRune = p.scanner.Scan()
 
 	var builder strings.Builder
@@ -1633,7 +1635,7 @@ func (p *parser) extractArray() (Array, error) {
 			} else {
 				lastValue := concatenatedValue
 				token = p.scanner.TokenText()
-				for concatenatedValue != nil && token != commaToken && token != arrayEndToken {
+				for concatenatedValue != nil && token != commaToken && token != arrayEndToken && p.scanner.Line == p.lastLine {
 					concatenatedValue, err = p.checkConcatenation(lastValue)
 					if err != nil {
 						return nil, err
@@ -1691,11 +1693,11 @@ func (p *parser) extractValue() (Value, error) {
 	}
 
 	// the scanner also accepts Go numbers like "0x10" or "1_000", they are not numbers
-	// in HOCON but unquoted strings
+	// in HOCON but unquoted strings, which can start with a number that has a '+' in its exponent, e.g. "1e+06_steps"
 	isNumber := p.currentRune == scanner.Int || p.currentRune == scanner.Float
-	if isNumber && strings.ContainsAny(token, "_xXoObB") {
+	if textStart := strings.IndexAny(token, "_xXoObB"); isNumber && textStart >= 0 {
 		token = p.glueAdjacent(token)
-		if !isUnquotedString(token) {
+		if strings.HasSuffix(token[:textStart], "+") || !isUnquotedString(token[textStart:]) {
 			return nil, invalidValueError(fmt.Sprintf("unknown value: %q", token), p.scanner.Line, p.scanner.Column)
 		}
 		p.advance()

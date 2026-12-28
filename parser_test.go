@@ -90,6 +90,24 @@ func TestParseNumberLikeTexts(t *testing.T) {
 	}
 }
 
+func TestParseNumberLikeTextsWithExponentPlus(t *testing.T) {
+	for _, text := range []string{"1.5e+04_300K.dat", "1e+06_steps", "1E+1_0", "-1e+06_steps"} {
+		t.Run(text, func(t *testing.T) {
+			got, err := ParseString("a=" + text + "\nb=[1," + text + "]\nc=" + text + " foo")
+			assertNoError(t, err)
+			assertDeepEqual(t, got, &Config{Object{"a": String(text), "b": Array{Int(1), String(text)}, "c": String(text + " foo")}})
+		})
+	}
+
+	for _, text := range []string{"1e+_5", "1_0e+5", "0x1p+4"} {
+		t.Run("return an error for "+text, func(t *testing.T) {
+			got, err := ParseString("a=" + text)
+			assertError(t, err, invalidValueError(fmt.Sprintf("unknown value: %q", text), 1, 3))
+			assertNil(t, got)
+		})
+	}
+}
+
 func TestParseNegativeIntegerSlice(t *testing.T) {
 	config, err := ParseString("values=[-1,0,2,-3]")
 	assertNoError(t, err)
@@ -2942,6 +2960,25 @@ func TestExtractArray(t *testing.T) {
 		assertNoError(t, err)
 		assertDeepEqual(t, got, Array{Int(1), Int(2)})
 	})
+
+	for _, tc := range []struct {
+		name, input string
+		want        Array
+	}{
+		{"strings", "[a b\nc d]", Array{String("a b"), String("c d")}},
+		{"single value", "[a b\nc]", Array{String("a b"), String("c")}},
+		{"whitespaces at the end of the line", "[a b \t\r\n\n c d]", Array{String("a b"), String("c d")}},
+		{"number-like texts", "[1_000 ms\n2_000 ms]", Array{String("1_000 ms"), String("2_000 ms")}},
+		{"substitutions", "[${?nonExisting}a\n${?nonExisting}b]", Array{String("a"), String("b")}},
+		{"arrays", "[[1] [2]\n[3] [4]]", Array{Array{Int(1), Int(2)}, Array{Int(3), Int(4)}}},
+		{"object that ends on the next line", "[{a = 1} {b = 2\n} {c = 3}\n{d = 4}]", Array{Object{"a": Int(1), "b": Int(2), "c": Int(3)}, Object{"d": Int(4)}}},
+	} {
+		t.Run("extract the concatenated elements on separate lines: "+tc.name, func(t *testing.T) {
+			got, err := ParseString("a = " + tc.input)
+			assertNoError(t, err)
+			assertDeepEqual(t, got, &Config{Object{"a": tc.want}})
+		})
+	}
 
 	t.Run("extract the array without an error if a line ends with a comment starting with the '#' character", func(t *testing.T) {
 		parser := newParser(strings.NewReader(`
