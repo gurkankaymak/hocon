@@ -385,7 +385,7 @@ func (c *Config) GetBooleanE(path string) (bool, error) {
 }
 
 // GetDuration method finds the value at the given path and returns it as a time.Duration
-// returns 0 if the value is not found, panics if the value is not a duration
+// returns 0 if the value is not found, panics if the value cannot be converted to a duration
 func (c *Config) GetDuration(path string) time.Duration {
 	durationValue, err := c.GetDurationE(path)
 	if err != nil && !errors.Is(err, ErrPathNotFound) {
@@ -396,19 +396,49 @@ func (c *Config) GetDuration(path string) time.Duration {
 }
 
 // GetDurationE method finds the value at the given path and returns it as a time.Duration
-// returns an error if the value is not found or is not a duration
+// returns an error if the value is not found or cannot be converted to a duration
 func (c *Config) GetDurationE(path string) (time.Duration, error) {
 	value := c.Get(path)
 	if value == nil {
 		return 0, pathNotFoundError(path)
 	}
 
-	duration, ok := value.(Duration)
-	if !ok {
-		return 0, cannotParseError(value, "Duration")
+	switch val := value.(type) {
+	case Duration:
+		return time.Duration(val), nil
+	case String:
+		if duration, ok := durationFromString(string(val)); ok {
+			return duration, nil
+		}
 	}
 
-	return time.Duration(duration), nil
+	return 0, cannotParseError(value, "Duration")
+}
+
+func durationFromString(text string) (time.Duration, bool) {
+	number, unit := splitDuration(strings.TrimSpace(text))
+	number = strings.TrimSpace(number)
+	if unit == 0 || strings.Contains(number, "_") {
+		return 0, false
+	}
+
+	// Keep integer nanoseconds exact, including both limits of time.Duration.
+	if !strings.ContainsAny(number, ".eEpP") {
+		value, err := strconv.ParseInt(number, 10, 64)
+		if err != nil || value > (1<<63-1)/int64(unit) || value < (-1<<63)/int64(unit) {
+			return 0, false
+		}
+
+		return time.Duration(value) * unit, true
+	}
+
+	value, err := strconv.ParseFloat(number, 64)
+	nanos := value * float64(unit)
+	if err == nil && nanos >= -1<<63 && nanos < 1<<63 {
+		return time.Duration(nanos), true
+	}
+
+	return 0, false
 }
 
 // Get method finds the value at the given path and returns it without casting to any type

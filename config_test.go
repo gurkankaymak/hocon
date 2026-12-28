@@ -695,6 +695,43 @@ func TestGetDurationE(t *testing.T) {
 		assertError(t, err, errors.New("cannot parse value: 1 to Duration!"))
 		assertEquals(t, got, time.Duration(0))
 	})
+
+	for text, want := range map[string]time.Duration{
+		"9223372036854775807ns":  1<<63 - 1,
+		"-9223372036854775808ns": -1 << 63,
+		"30s":                    30 * time.Second,
+		"10 seconds":             10 * time.Second,
+		"1.5 hours":              90 * time.Minute,
+		"-5 ms":                  -5 * time.Millisecond,
+		" 2 \t days \n":          48 * time.Hour,
+	} {
+		t.Run(fmt.Sprintf("convert the string %q", text), func(t *testing.T) {
+			got, err := (&Config{Object{"a": String(text)}}).GetDurationE("a")
+			assertNoError(t, err)
+			assertEquals(t, got, want)
+		})
+	}
+
+	for _, text := range []string{
+		"", "s", "30", "30 foo", "ten seconds", "inf seconds", "nan s", "1 h 5 m", "1h5m", "1_000s",
+		"9223372037s", "-9223372037s", "9223372036854775808ns", "-9223372036854775809ns", "1e20 s",
+	} {
+		t.Run(fmt.Sprintf("return an error for the string %q", text), func(t *testing.T) {
+			got, err := (&Config{Object{"a": String(text)}}).GetDurationE("a")
+			assertError(t, err, cannotParseError(String(text), "Duration"))
+			assertEquals(t, got, time.Duration(0))
+		})
+	}
+
+	t.Run("convert quoted values and environment variables", func(t *testing.T) {
+		t.Setenv("TEST_GET_DURATION", "30s")
+
+		config, err := ParseString("a = \"10 seconds\"\nb = 5s\nb = ${?TEST_GET_DURATION}")
+		assertNoError(t, err)
+		assertEquals(t, config.GetDuration("a"), 10*time.Second)
+		assertEquals(t, config.GetDuration("b"), 30*time.Second)
+		assertEquals(t, config.GetString("b"), "30s")
+	})
 }
 
 func TestWithFallback(t *testing.T) {

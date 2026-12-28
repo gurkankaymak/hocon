@@ -1847,27 +1847,31 @@ func numberLedValue(text string) Value {
 	return String(text)
 }
 
-// durationOf converts texts like "10s" or "1.5hours" to a Duration
-func durationOf(text string) (Duration, bool) {
+func splitDuration(text string) (string, time.Duration) {
 	unitStart := len(text)
 	for unitStart > 0 && unicode.IsLetter(rune(text[unitStart-1])) {
 		unitStart--
 	}
 
 	if unitStart == 0 || unitStart == len(text) {
-		return 0, false
+		return "", 0
 	}
 
-	unit := durationUnitOf(text[unitStart:])
+	return text[:unitStart], durationUnitOf(text[unitStart:])
+}
+
+// durationOf converts texts like "10s" or "1.5hours" to a Duration
+func durationOf(text string) (Duration, bool) {
+	number, unit := splitDuration(text)
 	if unit == 0 {
 		return 0, false
 	}
 
-	if value, err := strconv.Atoi(text[:unitStart]); err == nil {
+	if value, err := strconv.Atoi(number); err == nil {
 		return Duration(time.Duration(value) * unit), true
 	}
 
-	if value, err := strconv.ParseFloat(text[:unitStart], 64); err == nil {
+	if value, err := strconv.ParseFloat(number, 64); err == nil {
 		return Duration(time.Duration(value * float64(unit))), true
 	}
 
