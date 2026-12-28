@@ -1894,8 +1894,8 @@ func splitDuration(text string) (string, time.Duration) {
 		unitStart--
 	}
 
-	if unitStart == 0 || unitStart == len(text) {
-		return "", 0
+	if unitStart == len(text) {
+		return text, time.Millisecond
 	}
 
 	return text[:unitStart], durationUnitOf(text[unitStart:])

@@ -420,7 +420,8 @@ func (c *Config) GetBooleanE(path string) (bool, error) {
 }
 
 // GetDuration method finds the value at the given path and returns it as a time.Duration
-// returns 0 if the value is not found, panics if the value cannot be converted to a duration
+// (a number without a unit is in milliseconds), returns 0 if the value is not found,
+// panics if the value cannot be converted to a duration
 func (c *Config) GetDuration(path string) time.Duration {
 	durationValue, err := c.GetDurationE(path)
 	if err != nil && !errors.Is(err, ErrPathNotFound) {
@@ -431,7 +432,8 @@ func (c *Config) GetDuration(path string) time.Duration {
 }
 
 // GetDurationE method finds the value at the given path and returns it as a time.Duration
-// returns an error if the value is not found or cannot be converted to a duration
+// (a number without a unit is in milliseconds), returns an error if the value is not found
+// or cannot be converted to a duration
 func (c *Config) GetDurationE(path string) (time.Duration, error) {
 	value := c.Get(path)
 	if value == nil {
@@ -441,8 +443,8 @@ func (c *Config) GetDurationE(path string) (time.Duration, error) {
 	switch val := value.(type) {
 	case Duration:
 		return time.Duration(val), nil
-	case String:
-		if duration, ok := durationFromString(string(val)); ok {
+	case Int, Float32, Float64, String:
+		if duration, ok := durationFromString(rawString(val)); ok {
 			return duration, nil
 		}
 	}

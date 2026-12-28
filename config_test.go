@@ -740,7 +740,7 @@ func TestGetBooleanE(t *testing.T) {
 }
 
 func TestGetDurationE(t *testing.T) {
-	config := &Config{Object{"a": Duration(5 * time.Second), "b": Int(1)}}
+	config := &Config{Object{"a": Duration(5 * time.Second), "b": Boolean(true)}}
 
 	t.Run("get duration", func(t *testing.T) {
 		got, err := config.GetDurationE("a")
@@ -756,9 +756,22 @@ func TestGetDurationE(t *testing.T) {
 
 	t.Run("return an error if the value is not a duration", func(t *testing.T) {
 		got, err := config.GetDurationE("b")
-		assertError(t, err, errors.New("cannot parse value: 1 to Duration!"))
+		assertError(t, err, errors.New("cannot parse value: true to Duration!"))
 		assertEquals(t, got, time.Duration(0))
 	})
+
+	for value, want := range map[Value]time.Duration{
+		Int(5000):     5 * time.Second,
+		Int(0):        0,
+		Float64(-1.5): -1500 * time.Microsecond,
+		Float32(0.1):  100 * time.Microsecond,
+	} {
+		t.Run(fmt.Sprintf("read the number %s as milliseconds", value), func(t *testing.T) {
+			got, err := (&Config{Object{"a": value}}).GetDurationE("a")
+			assertNoError(t, err)
+			assertEquals(t, got, want)
+		})
+	}
 
 	for text, want := range map[string]time.Duration{
 		"9223372036854775807ns":  1<<63 - 1,
@@ -769,6 +782,8 @@ func TestGetDurationE(t *testing.T) {
 		"1e3 s":                  1000 * time.Second,
 		"-5 ms":                  -5 * time.Millisecond,
 		" 2 \t days \n":          48 * time.Hour,
+		"30":                     30 * time.Millisecond,
+		" 1.5 ":                  1500 * time.Microsecond,
 	} {
 		t.Run(fmt.Sprintf("convert the string %q", text), func(t *testing.T) {
 			got, err := (&Config{Object{"a": String(text)}}).GetDurationE("a")
@@ -778,8 +793,8 @@ func TestGetDurationE(t *testing.T) {
 	}
 
 	for _, text := range []string{
-		"", "s", "30", "30 foo", "ten seconds", "inf seconds", "nan s", "1 h 5 m", "1h5m", "1_000s", "1_000.5s",
-		"9223372037s", "-9223372037s", "9223372036854775808ns", "-9223372036854775809ns", "1e20 s", "-1e20 s",
+		"", "s", "-", "30 foo", "ten seconds", "inf seconds", "nan s", "1 h 5 m", "1h5m", "1_000", "1_000s", "1_000.5s",
+		"9223372037s", "-9223372037s", "9223372036854775808ns", "-9223372036854775809ns", "1e20 s", "-1e20 s", "9223372036855",
 	} {
 		t.Run(fmt.Sprintf("return an error for the string %q", text), func(t *testing.T) {
 			got, err := (&Config{Object{"a": String(text)}}).GetDurationE("a")
