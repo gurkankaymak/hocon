@@ -702,6 +702,7 @@ func TestGetDurationE(t *testing.T) {
 		"30s":                    30 * time.Second,
 		"10 seconds":             10 * time.Second,
 		"1.5 hours":              90 * time.Minute,
+		"1e3 s":                  1000 * time.Second,
 		"-5 ms":                  -5 * time.Millisecond,
 		" 2 \t days \n":          48 * time.Hour,
 	} {
@@ -713,8 +714,8 @@ func TestGetDurationE(t *testing.T) {
 	}
 
 	for _, text := range []string{
-		"", "s", "30", "30 foo", "ten seconds", "inf seconds", "nan s", "1 h 5 m", "1h5m", "1_000s",
-		"9223372037s", "-9223372037s", "9223372036854775808ns", "-9223372036854775809ns", "1e20 s",
+		"", "s", "30", "30 foo", "ten seconds", "inf seconds", "nan s", "1 h 5 m", "1h5m", "1_000s", "1_000.5s",
+		"9223372037s", "-9223372037s", "9223372036854775808ns", "-9223372036854775809ns", "1e20 s", "-1e20 s",
 	} {
 		t.Run(fmt.Sprintf("return an error for the string %q", text), func(t *testing.T) {
 			got, err := (&Config{Object{"a": String(text)}}).GetDurationE("a")

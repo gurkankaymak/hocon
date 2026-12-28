@@ -2394,17 +2394,28 @@ func TestConcatenations(t *testing.T) {
 		}})
 	})
 
+	t.Run("concatenate a duration that comes through a substitution with its text", func(t *testing.T) {
+		got, err := ParseString("a = 60s\nb = 30 minute\nc = sleep ${a}\nd = ${b}s\ne = ${a}\nf = ${?nonExisting}${a}")
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{
+			"a": Duration(time.Minute), "b": Duration(30 * time.Minute), "c": String("sleep 60s"), "d": String("30 minutes"),
+			"e": Duration(time.Minute), "f": Duration(time.Minute),
+		}})
+		assertEquals(t, got.GetDuration("d"), 30*time.Minute)
+	})
+
 	t.Run("concatenate the values in a root array", func(t *testing.T) {
 		got, err := ParseString("[${?nonExisting}, 1.10 x, {a = 1.10}]")
 		assertNoError(t, err)
 		assertDeepEqual(t, got, &Config{Array{String("1.10 x"), Object{"a": Float64(1.1)}}})
 	})
 
-	t.Run("get a number and a boolean of an unresolved config", func(t *testing.T) {
-		config, err := ParseStringUnresolved("a = 1.10\nb = on")
+	t.Run("get a number, a boolean and a duration of an unresolved config", func(t *testing.T) {
+		config, err := ParseStringUnresolved("a = 1.10\nb = on\nc = 60s")
 		assertNoError(t, err)
 		assertDeepEqual(t, config.Get("a"), Float64(1.1))
 		assertDeepEqual(t, config.Get("b"), Boolean(true))
+		assertDeepEqual(t, config.Get("c"), Duration(time.Minute))
 	})
 
 	t.Run("concatenate the arrays with a substitution in the middle", func(t *testing.T) {

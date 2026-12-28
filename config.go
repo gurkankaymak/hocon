@@ -962,10 +962,10 @@ func (d Duration) String() string {
 	return strconv.FormatInt(int64(duration), 10) + "ns"
 }
 
-// literal is a number or boolean that is written differently from what its String method returns, e.g. 1.10, 1e3, 007
-// or on: a concatenation uses its text. It is a part of a concatenation or the value of a field, as a substitution in a
-// concatenation can refer to that field, e.g. "a = 2.10" and "b = ${a}.4". A resolved config does not have any literals,
-// normalize replaces them with their numbers and booleans.
+// literal is a number, boolean or duration that is written differently from what its String method returns, e.g. 1.10,
+// 1e3, 007, on or 60s: a concatenation uses its text. It is a part of a concatenation or the value of a field, as a
+// substitution in a concatenation can refer to that field, e.g. "a = 2.10" and "b = ${a}.4". A resolved config does not
+// have any literals, normalize replaces them with their values.
 type literal struct {
 	Value
 	text string
@@ -973,7 +973,7 @@ type literal struct {
 
 func (l literal) String() string { return l.text }
 
-// withoutText returns the number or boolean of a literal, and any other value as it is
+// withoutText returns the value of a literal, and any other value as it is
 func withoutText(value Value) Value {
 	if l, ok := value.(literal); ok {
 		return l.Value

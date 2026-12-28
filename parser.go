@@ -1167,10 +1167,7 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 				value = concatenated
 			}
 
-			switch value.(type) {
-			case Int, Float64, Boolean:
-				value = p.concatenated(value) // the text is kept for the substitutions that refer to the field
-			}
+			value = p.literalOf(value) // the text is kept for the substitutions that refer to the field
 
 			if text == "+" {
 				// "a += b" is "a = ${?a} [b]", as the hocon spec defines it, so it appends to the earlier value of the key
@@ -1528,26 +1525,35 @@ func (p *parser) checkConcatenation(lastValue Value) (Value, error) {
 	return nil, nil
 }
 
-// withText keeps the text of the given value, a number, boolean or duration that has just been extracted (see concatenated)
+// withText keeps the text of the given value, a number, boolean or duration that has just been extracted (see literalOf)
 func (p *parser) withText(value Value, text string) Value {
 	p.lastText = text
 	return value
 }
 
-// concatenated returns the given value, which has just been extracted, as a part of a concatenation, which uses the text
-// of the value as it is written: "a = 1.10 x", "a = on x" and "a = 1m x" are "1.10 x", "on x" and "1m x", while the
-// values themselves are 1.1, true and 1m0s
-func (p *parser) concatenated(value Value) Value {
+// literalOf returns the given value, which has just been extracted, with its text if it is a number, boolean or duration
+// that is written differently from what its String method returns, and any other value as it is
+func (p *parser) literalOf(value Value) Value {
 	switch value.(type) {
-	case Duration:
-		return String(p.lastText)
-	case Int, Float64, Boolean:
+	case Int, Float64, Boolean, Duration:
 		if p.lastText != value.String() {
 			return literal{Value: value, text: p.lastText}
 		}
 	}
 
 	return value
+}
+
+// concatenated returns the given value, which has just been extracted, as a part of a concatenation, which uses the text
+// of the value as it is written: "a = 1.10 x", "a = on x" and "a = 1m x" are "1.10 x", "on x" and "1m x", while the
+// values themselves are 1.1, true and 1m0s. A duration is a string there even if the other parts are undefined, e.g.
+// "60s" in "a = 60s${?x}", which would be "1m" as a duration.
+func (p *parser) concatenated(value Value) Value {
+	if _, ok := value.(Duration); ok {
+		return String(p.lastText)
+	}
+
+	return p.literalOf(value)
 }
 
 // concatenate appends the given value, with the whitespaces before it, to the last value or to its concatenation. An
