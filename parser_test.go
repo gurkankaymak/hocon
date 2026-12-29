@@ -1982,6 +1982,85 @@ func TestObjectsAfterOtherValuesOfTheKey(t *testing.T) {
 	}
 }
 
+func TestErrorsInReplacedValues(t *testing.T) {
+	const others = "\nfive { c = 5 }\nnone { c = null }\nobject { c { m = 2 } }\no { k = 3 }"
+
+	for input, want := range map[string]Object{
+		// c += 1 finds the later value of c, which is not an array
+		"b = ${five}\nb { c += 1 }\nb { c = 5 }":          {"c": Int(5)},
+		"b { c += 1 }\nb = ${five}":                       {"c": Int(5)},
+		"b { c += 1 }\nb = ${?nonExisting}\nb { c = 5 }":  {"c": Int(5)},
+		"b { c += 1 }\nb = ${five} { c { m = 2 } }":       {"c": Object{"m": Int(2)}},
+		"b.c += 1\nb = { c = 5 } ${o}":                    {"c": Int(5), "k": Int(3)},
+		"b = ${o}\nb { c += 1, d = 4 }\nb { c = null }":   {"c": null, "d": Int(4), "k": Int(3)},
+		"b = ${o} { c += 1, d = 4 }\nb = ${none}":         {"c": null, "d": Int(4), "k": Int(3)},
+		"b { c { d += 1, e = 4 } }\nb = ${o} { c.d = 5 }": {"c": Object{"d": Int(5), "e": Int(4)}, "k": Int(3)},
+
+		"b { c = ${o} text, d = 4 }\nb = ${five}":         {"c": Int(5), "d": Int(4)},
+		"b { c = ${nonExisting}, d = 4 }\nb = ${five}":    {"c": Int(5), "d": Int(4)},
+		"b { c = [${nonExisting}] }\nb = ${none}":         {"c": null},
+		"b { c { m = ${nonExisting} } }\nb = ${five}":     {"c": Int(5)},
+		"b = { c = ${nonExisting} } ${five} ${object}":    {"c": Object{"m": Int(2)}},
+		"b { c = ${nonExisting} }\nb = ${b} { c = null }": {"c": null},
+		"b { c { d = ${b} } }\nb = ${five}":               {"c": Int(5)},
+	} {
+		t.Run("ignore an error in a value that a later one replaces: "+input, func(t *testing.T) {
+			got, err := ParseString(input + others)
+			assertNoError(t, err)
+			assertDeepEqual(t, got.GetObject("b"), want)
+
+			found := Array{want["c"]}
+			if object, ok := want["c"].(Object); ok && object["m"] != nil {
+				found = append(found, object["m"])
+			}
+
+			// a is resolved before b, and r after it
+			got, err = ParseString(input + others + "\na = [${b.c}, ${?b.c.m}]\nr = [${b.c}, ${?b.c.m}]")
+			assertNoError(t, err)
+			assertDeepEqual(t, got.GetObject("b"), want)
+			assertDeepEqual(t, got.GetArray("a"), found)
+			assertDeepEqual(t, got.GetArray("r"), found)
+		})
+	}
+
+	t.Run("ignore an error in a value of an array at the root that a later one replaces", func(t *testing.T) {
+		got, err := ParseString("[{ b { c = ${nonExisting} }, b = ${?nonExisting} { c = 5 } }]")
+		assertNoError(t, err)
+		assertDeepEqual(t, got.GetRoot(), Array{Object{"b": Object{"c": Int(5)}}})
+	})
+
+	unresolved := errors.New("could not resolve substitution: ${nonExisting} to a value")
+
+	for input, want := range map[string]error{
+		// an object does not replace the values before it, it is merged into them if they are objects
+		"b { c = ${nonExisting} }\nb = ${object}":        unresolved,
+		"b { c { m = 1, n = [1] ${o} } }\nb = ${object}": invalidConcatenationError(),
+		"b { c { n = ${b} } }\nb = ${object}":            errors.New("detected substitution cycle: ${b}"),
+
+		// another key has the same value
+		"b = ${x}\nb { c = 5 }\nx { c = ${nonExisting} }":               unresolved,
+		"b { c = ${nonExisting} }\nb = ${b} { c = 5, d = ${b.c} text }": unresolved,
+
+		"b { c = 5, d = [1, { c = ${nonExisting} }] }":                    unresolved,
+		"b { c = ${nonExisting} }\nb = ${five}\nx { c = ${nonExisting} }": unresolved,
+	} {
+		t.Run("return an error in a value that no later one replaces: "+input, func(t *testing.T) {
+			for _, reference := range []string{"", "\na = ${?b.c}", "\na = ${?b.c.m}", "\nr = ${?b.c.m}"} {
+				got, err := ParseString(input + others + reference)
+				assertError(t, err, want)
+				assertNil(t, got)
+			}
+		})
+	}
+
+	t.Run("return the error of the first key if more than one has an error", func(t *testing.T) {
+		for i := 0; i < 50; i++ {
+			_, err := ParseString("b { c = ${nonExisting}, d = ${alsoNonExisting} }")
+			assertError(t, err, unresolved)
+		}
+	})
+}
+
 func TestSubstitutionPathsThroughUnresolvedValues(t *testing.T) {
 	// the inputs are parsed repeatedly, as the result must not depend on the random order of the map iteration
 	parseRepeatedly := func(t *testing.T, input string, expected *Config) {
@@ -2116,6 +2195,13 @@ func TestSubstitutionPathsThroughUnresolvedValues(t *testing.T) {
 		})
 	}
 
+	t.Run("resolve an optional path through an object that contains itself", func(t *testing.T) {
+		parseRepeatedly(t, "a = ${?b.d.d.d}\nb { d = ${?b} }\nb { d.d { d = 1 } }", &Config{Object{
+			"a": Int(1),
+			"b": Object{"d": Object{"d": Object{"d": Int(1)}}},
+		}})
+	})
+
 	t.Run("resolve an optional path through a substitution inside an array", func(t *testing.T) {
 		parseRepeatedly(t, "arr = [${?b.c}]\nb = ${d}\nd = { c = 1 }\nx = ${arr}", &Config{Object{
 			"arr": Array{Int(1)},
@@ -2126,11 +2212,12 @@ func TestSubstitutionPathsThroughUnresolvedValues(t *testing.T) {
 	})
 
 	for input, path := range map[string]string{
-		"b = ${nonExisting}":                   "nonExisting",
-		"b { c = 1 }\nb = ${nonExisting}":      "nonExisting",
-		"b = { c = 1 } ${nonExisting}":         "nonExisting",
-		"b = ${x}\nx { c = ${nonExisting} }":   "nonExisting",
-		"b = ${x}\nb.c = 5\nx { c { d = 1 } }": "b.c.d",
+		"b = ${nonExisting}":                                    "nonExisting",
+		"b { c = 1 }\nb = ${nonExisting}":                       "nonExisting",
+		"b = { c = 1 } ${nonExisting}":                          "nonExisting",
+		"b = ${x}\nx { c = ${nonExisting} }":                    "nonExisting",
+		"b { c = ${nonExisting} }\nb = ${x}\nx { c { d = 1 } }": "nonExisting",
+		"b = ${x}\nb.c = 5\nx { c { d = 1 } }":                  "b.c.d",
 	} {
 		t.Run("return an error if a required path cannot be resolved: "+input, func(t *testing.T) {
 			for _, key := range []string{"a", "r"} {
@@ -2225,6 +2312,10 @@ func TestValuesReferredToMoreThanOnce(t *testing.T) {
 					if current, err = ParseString(strings.Replace(input, "x = [1, ${?nonExisting}]", "x { z = 1 }", 1)); err == nil {
 						_, err = current.WithFallback(config).Resolve()
 					}
+				}
+				if err == nil {
+					// all values are checked for errors after one is ignored
+					_, err = ParseString(input + "\nb { c = ${nonExisting} }\nb = { c = 5 } ${a0}")
 				}
 				done <- err
 			}()

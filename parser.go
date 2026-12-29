@@ -265,17 +265,14 @@ func resolveAcyclicSubstitutions(root Object, r *resolution, valueOptional ...Va
 		}
 	case Object:
 		// in a fixed order, as the values of the substitutions in a cycle depend on the one that is resolved first
-		keys := make([]string, 0, len(v))
-		for key := range v {
-			keys = append(keys, key)
-		}
-
-		sort.Strings(keys)
-
-		for _, key := range keys {
+		for _, key := range sortedKeys(v) {
 			err := processSubstitution(root, v[key], r, func(foundValue Value) { v[key] = foundValue })
 			if err != nil {
-				return err
+				if isCycle(err) {
+					return err
+				}
+
+				v[key] = failedValue{err: err}
 			}
 		}
 	default:
@@ -283,6 +280,23 @@ func resolveAcyclicSubstitutions(root Object, r *resolution, valueOptional ...Va
 	}
 
 	return nil
+}
+
+func sortedKeys(object Object) []string {
+	keys := make([]string, 0, len(object))
+	for key := range object {
+		keys = append(keys, key)
+	}
+
+	sort.Strings(keys)
+
+	return keys
+}
+
+// failedValue is the value of a key that could not be resolved, which is only an error if no later value replaces it
+type failedValue struct {
+	Null
+	err error
 }
 
 func processSubstitution(root Object, value Value, r *resolution, resolveFunc func(value Value)) error {
@@ -296,6 +310,10 @@ func processSubstitution(root Object, value Value, r *resolution, resolveFunc fu
 		// a nil substitution, which only a config built in code can have, is undefined like a nil value
 		resolveFunc(nil)
 		return nil
+	}
+
+	if failed, ok := value.(failedValue); ok {
+		return failed.err
 	}
 
 	if d, ok := value.(definition); ok {
@@ -604,6 +622,11 @@ func (e *cycleError) Error() string {
 	return "detected substitution cycle: " + e.substitution.String()
 }
 
+func isCycle(err error) bool {
+	var cycle *cycleError
+	return errors.As(err, &cycle)
+}
+
 // handleCycle returns the error of the lookup of the given substitution after handling a cycle as the Lightbend config
 // library does: an optional substitution that is part of a cycle is undefined (no error), without the fallback to the
 // environment variable, e.g. b in "a = { b = ${?a} }", while for a required one the cycle stays an error, which the
@@ -645,6 +668,10 @@ func lookupPath(root Object, value Value, keys []string, r *resolution) (Value, 
 	value, err := resolvePath(root, value, keys, r)
 
 	for _, key := range keys {
+		if failed, ok := value.(failedValue); ok {
+			return nil, failed.err
+		}
+
 		object, _ := objectOf(value)
 		value = object[key]
 	}
@@ -671,6 +698,10 @@ func resolvePath(root Object, value Value, keys []string, r *resolution) (Value,
 	switch v := value.(type) {
 	case Object:
 		element, err := resolvePath(root, v[keys[0]], keys[1:], r)
+		if err != nil && !isCycle(err) {
+			element, err = failedValue{err: err}, nil
+		}
+
 		if err != nil || element == nil {
 			return Object{}, err
 		}
@@ -900,6 +931,10 @@ func normalize(value Value) (Value, error) {
 	n := &normalization{done: map[containerID]normalized{}, unmarking: unmarking{}}
 
 	result, err := n.normalize(value)
+	if err == nil && n.hasFailed {
+		err = failureIn(result, map[containerID]bool{})
+	}
+
 	if err != nil {
 		return nil, err
 	}
@@ -911,12 +946,47 @@ func normalize(value Value) (Value, error) {
 	return result, nil
 }
 
+// failureIn returns the error of the first failed value in the given value, nil if there is none
+func failureIn(value Value, checked map[containerID]bool) error {
+	if object, ok := objectOf(value); ok {
+		value = object
+	}
+
+	if id, ok := containerIDOf(value); ok {
+		if checked[id] {
+			return nil
+		}
+
+		checked[id] = true
+	}
+
+	switch v := value.(type) {
+	case failedValue:
+		return v.err
+	case Array:
+		for _, element := range v {
+			if err := failureIn(element, checked); err != nil {
+				return err
+			}
+		}
+	case Object:
+		for _, key := range sortedKeys(v) {
+			if err := failureIn(v[key], checked); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
 // normalization has the results of normalize for the arrays, objects and concatenations it has normalized (see
 // containerIDOf), a value that the resolution put in more than one place is normalized once
 type normalization struct {
 	unmarking
-	done     map[containerID]normalized
-	hasMarks bool // whether there can be marks (see markedRoot) in the results
+	done      map[containerID]normalized
+	hasMarks  bool // whether there can be marks (see markedRoot) in the results
+	hasFailed bool // whether there can be failed values in the results
 }
 
 type normalized struct {
@@ -959,7 +1029,11 @@ func (n *normalization) normalizeValue(value Value) (Value, error) {
 		for key, element := range v {
 			resolved, err := n.normalize(element)
 			if err != nil {
-				return nil, err
+				resolved = failedValue{err: err}
+			}
+
+			if _, failed := resolved.(failedValue); failed {
+				n.hasFailed = true
 			}
 
 			if resolved == nil {
@@ -1402,6 +1476,7 @@ func mergeObjects(existing Object, new Object) {
 //   - a new object is merged into an existing object, and kept as the alternative of an existing value that is not
 //     resolved yet (a substitution, a concatenation or a value with alternative), to be merged into it if that
 //     resolves to an object
+//   - a new object does not replace a failed value, which could have been an object
 //   - a new object overrides any other existing value, which is kept as null so that the object is not merged into an
 //     earlier object of the key later, e.g. the one in the file that includes this one
 //   - a new substitution or concatenation keeps the existing value as the fallback for an undefined result, or to be
@@ -1414,6 +1489,10 @@ func overrideValue(existing, new Value) Value {
 	case Object:
 		if object, ok := objectOf(existing); ok {
 			mergeObjects(object, v)
+			return existing
+		}
+
+		if _, failed := existing.(failedValue); failed {
 			return existing
 		}
 

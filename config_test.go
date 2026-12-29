@@ -1026,6 +1026,17 @@ func TestResolve(t *testing.T) {
 		}})
 	})
 
+	t.Run("ignore an error in a value of the fallback config that the current config replaces", func(t *testing.T) {
+		mainConfig, err := ParseStringUnresolved("a = ${b}\nb { c = 5, d = null }")
+		assertNoError(t, err)
+		fallbackConfig, err := ParseStringUnresolved("a { c += 1, d = ${nonExisting}, e = 4 }")
+		assertNoError(t, err)
+		got, err := mainConfig.WithFallback(fallbackConfig).Resolve()
+		assertNoError(t, err)
+		b := Object{"c": Int(5), "d": null}
+		assertDeepEqual(t, got, &Config{Object{"a": Object{"c": Int(5), "d": null, "e": Int(4)}, "b": b}})
+	})
+
 	t.Run("return an error if a required substitution cannot be resolved", func(t *testing.T) {
 		config, err := ParseStringUnresolved("a = ${nonExisting}")
 		assertNoError(t, err)
