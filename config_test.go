@@ -888,26 +888,96 @@ func TestWithFallback(t *testing.T) {
 		assertDeepEqual(t, fallback, &Config{Object{"a": Object{"x": Int(1)}, "b": Object{"x": Int(1)}}})
 	})
 
-	t.Run("not merge an object of an unresolved config into the one in the fallback config if the key has another value before it", func(t *testing.T) {
-		for _, inputs := range [][]string{
-			{"a { b = null, b { x = 1 } }", "a { b { z = 3 }, c = 4 }"},
-			{"a { b = null, b { x = 1 } }", "a = ${d}\nd { b { z = 3 }, c = 4 }"},
-			{"a = ${?e}\na { b = null, b { x = 1 } }", "a { b { z = 3 }, c = 4 }"},
-			{"a { b { x = 1 } }", "a { b = null, b { x = 2 } }", "a { b { z = 3 }, c = 4 }"},
-		} {
-			got := &Config{Object{}}
+	parse := func(t *testing.T, input string) *Config {
+		t.Helper()
+		config, err := ParseString(input)
+		assertNoError(t, err)
 
-			for _, input := range inputs {
-				fallback, err := ParseStringUnresolved(input)
-				assertNoError(t, err)
+		return config
+	}
 
-				got = got.WithFallback(fallback)
+	for _, inputs := range [][]string{
+		{"a { b = null, b { x = 1 } }", "a { b { z = 3 }, c = 4 }"},
+		{"a { b = 5, b.x = 1 }", "a { b.z = 3, c = 4 }"},
+		{"a { b { z = 3 }, b = [5], b { x = 1 } }", "a { b { z = 3 }, c = 4 }"},
+		{"a { b = ${n}, b { x = 1 } }\nn = 5", "a { b { z = 3 }, c = 4 }"},
+		{"a { b = null, b = ${o} }\no { x = 1 }", "a { b { z = 3 }, c = 4 }"},
+		{"a { b = null, b { x = 1 }, b = ${o} }\no {}", "a { b { z = 3 }, c = 4 }"},
+		{"a = { b = null } { b { x = 1 } }", "a { b { z = 3 }, c = 4 }"},
+		{"a = { b = null } ${o}\no { b { x = 1 } }", "a { b { z = 3 }, c = 4 }"},
+		{"a { b = null, b { x = 1 } }", "a = ${d}\nd { b { z = 3 }, c = 4 }"},
+		{"a = ${?e}\na { b = null, b { x = 1 } }", "a { b { z = 3 }, c = 4 }"},
+		{"a { b { x = 1 } }", "a { b = null }", "a { b { z = 3 }, c = 4 }"},
+		{"a { b { x = 1 } }", "a { b = null, b { x = 2 } }", "a { b { z = 3 }, c = 4 }"},
+		{"a { b = null, b { x = 1 } }", "a { b { z = 2 } }", "a { b { z = 3 }, c = 4 }"},
+		{"a { c = 4 }", "a { b = null, b { x = 1 } }", "a { b { z = 3 } }"},
+	} {
+		t.Run(fmt.Sprintf("not merge an object into the one in the fallback config if the key has another value in between: %q", inputs), func(t *testing.T) {
+			for _, resolved := range []bool{true, false} {
+				parseString := ParseString
+				if !resolved {
+					parseString = ParseStringUnresolved
+				}
+
+				configs := make([]*Config, len(inputs))
+
+				for i, input := range inputs {
+					var err error
+					configs[i], err = parseString(input)
+					assertNoError(t, err)
+				}
+
+				last := len(configs) - 1
+				toFirst, toLast := configs[0], configs[last]
+
+				for i := 1; i <= last; i++ {
+					toFirst, toLast = toFirst.WithFallback(configs[i]), configs[last-i].WithFallback(toLast)
+				}
+
+				for _, config := range []*Config{toFirst, toLast} {
+					if !resolved {
+						_, err := config.Resolve()
+						assertNoError(t, err)
+					}
+					assertDeepEqual(t, config.GetObject("a"), Object{"b": Object{"x": Int(1)}, "c": Int(4)})
+				}
 			}
+		})
+	}
 
-			got, err := got.Resolve()
-			assertNoError(t, err)
-			assertDeepEqual(t, got.GetObject("a"), Object{"b": Object{"x": Int(1)}, "c": Int(4)})
-		}
+	t.Run("merge the object of a substitution that refers to an object with another value before it", func(t *testing.T) {
+		got := parse(t, "o { p = null, p { x = 1 } }\na = ${o}\nb = ${o.p}\nl = [${o}]").WithFallback(parse(t, "a.p.z = 3\nb.z = 3\no.p.z = 3"))
+		assertDeepEqual(t, got.GetRoot(), Object{
+			"a": Object{"p": Object{"x": Int(1), "z": Int(3)}},
+			"b": Object{"x": Int(1), "z": Int(3)},
+			"l": Array{Object{"p": Object{"x": Int(1)}}},
+			"o": Object{"p": Object{"x": Int(1)}},
+		})
+	})
+
+	t.Run("merge the config at a path as the config it is from", func(t *testing.T) {
+		config := parse(t, "a { b = null, b { x = 1 } }").WithFallback(parse(t, "a.y = 2"))
+		got := config.GetConfig("a").WithFallback(parse(t, "b.z = 3"))
+		assertDeepEqual(t, got.GetRoot(), Object{"b": Object{"x": Int(1)}, "y": Int(2)})
+		got = config.GetConfig("a.b").WithFallback(parse(t, "z = 3"))
+		assertDeepEqual(t, got.GetRoot(), Object{"x": Int(1), "z": Int(3)})
+	})
+
+	t.Run("merge a config that was resolved again as before", func(t *testing.T) {
+		config, err := parse(t, "a = null, a { x = 1 }").Resolve()
+		assertNoError(t, err)
+
+		got := config.WithFallback(parse(t, "a.z = 3"))
+		assertDeepEqual(t, got.GetRoot(), Object{"a": Object{"x": Int(1)}})
+	})
+
+	t.Run("merge the values that the root of the config has at the moment", func(t *testing.T) {
+		config, fallback := parse(t, "a = null, a { x = 1 }, b = null, b { x = 1 }"), parse(t, "a.z = 3, b.z = 3")
+		delete(config.GetRoot().(Object), "a")
+		config.GetRoot().(Object)["b"] = Int(5)
+
+		got := config.WithFallback(fallback)
+		assertDeepEqual(t, got.GetRoot(), Object{"a": Object{"z": Int(3)}, "b": Int(5)})
 	})
 }
 

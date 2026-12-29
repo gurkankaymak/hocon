@@ -938,14 +938,14 @@ func TestMergeObjects(t *testing.T) {
 		assertDeepEqual(t, existing, expected)
 	})
 
-	t.Run("merge into an object that overrides a non-object value, and not modify it in mergedObject", func(t *testing.T) {
+	t.Run("merge into an object that overrides a non-object value, and not modify it in merges.object", func(t *testing.T) {
 		overriding := func(object Object) Object {
 			return Object{"b": &valueWithAlternative{value: null, alternative: object}}
 		}
 		existing := overriding(Object{"e": Int(5)})
 		new := Object{"b": Object{"f": Int(1)}}
 
-		got := mergedObject(existing, new)
+		got := newMerges().object(existing, new)
 		assertDeepEqual(t, got, overriding(Object{"e": Int(5), "f": Int(1)}))
 		assertDeepEqual(t, existing, overriding(Object{"e": Int(5)}))
 
@@ -1563,7 +1563,7 @@ func TestSelfReferentialSubstitutions(t *testing.T) {
 		for i := 0; i < 50; i++ {
 			got, err := ParseString(input)
 			assertNoError(t, err)
-			assertDeepEqual(t, got, expected)
+			assertDeepEqual(t, got.GetRoot(), expected.GetRoot())
 		}
 	}
 
@@ -1750,7 +1750,7 @@ func TestSelfReferentialSubstitutions(t *testing.T) {
 		select {
 		case err := <-done:
 			assertNoError(t, err)
-			assertDeepEqual(t, got, &Config{Object{"a": Object{"b": Object{"b": Int(1)}}}})
+			assertDeepEqual(t, got.GetRoot(), Object{"a": Object{"b": Object{"b": Int(1)}}})
 		case <-time.After(10 * time.Second):
 			t.Fatal("parsing an object that 100 of its fields refer to did not finish in 10 seconds")
 		}
@@ -1803,7 +1803,7 @@ func TestDuplicateKeysWithSubstitutions(t *testing.T) {
 	t.Run("override an earlier substitution that resolves to a non-object value with a later object", func(t *testing.T) {
 		got, err := ParseString("s = str\na = ${s}\na = { d = 1 }")
 		assertNoError(t, err)
-		assertDeepEqual(t, got, &Config{Object{"s": String("str"), "a": Object{"d": Int(1)}}})
+		assertDeepEqual(t, got.GetRoot(), Object{"s": String("str"), "a": Object{"d": Int(1)}})
 	})
 
 	t.Run("merge a later object into an earlier substitution that resolves to an object", func(t *testing.T) {
@@ -1870,13 +1870,13 @@ func TestDuplicateKeysWithSubstitutions(t *testing.T) {
 	t.Run("merge a later object into an earlier optional override that resolves to an object", func(t *testing.T) {
 		got, err := ParseString("a = 1\na = ${?x}\na = { b = 1 }\nx = { c = 2 }")
 		assertNoError(t, err)
-		assertDeepEqual(t, got, &Config{Object{"a": Object{"b": Int(1), "c": Int(2)}, "x": Object{"c": Int(2)}}})
+		assertDeepEqual(t, got.GetRoot(), Object{"a": Object{"b": Int(1), "c": Int(2)}, "x": Object{"c": Int(2)}})
 	})
 
 	t.Run("override an earlier string concatenation with a later object", func(t *testing.T) {
 		got, err := ParseString("x = 5\na = foo ${x}\na = { b = 1 }")
 		assertNoError(t, err)
-		assertDeepEqual(t, got, &Config{Object{"x": Int(5), "a": Object{"b": Int(1)}}})
+		assertDeepEqual(t, got.GetRoot(), Object{"x": Int(5), "a": Object{"b": Int(1)}})
 	})
 
 	t.Run("merge a path expression into an earlier substitution that resolves to an object", func(t *testing.T) {
@@ -1950,6 +1950,13 @@ func TestObjectsAfterOtherValuesOfTheKey(t *testing.T) {
 		"b = ${x}\nb = ${b} { c = null, c { m = ${b.c.d.e} } }" + xy: {"c": Object{"m": Int(1)}, "k": Int(3)},
 		// ${x.k} is not an object, so nothing of { d = null, d { m = 2 } } is left
 		"b = ${y}\nb { c { d = null, d { m = 2 } }, c = ${x.k}, c { m = 2 } }" + xy: {"c": Object{"m": Int(2)}, "n": Int(4)},
+
+		// values that are only known not to be objects after the resolution
+		"b = ${x}\nb { c = ${x.k}, c { m = 2 } }" + xy:                     {"c": Object{"m": Int(2)}, "k": Int(3)},
+		"b { c { d = 1 } }\nb = { c = 5 } ${?nonExisting} { c { m = 2 } }": {"c": Object{"m": Int(2)}},
+		"b { l = [{ c = ${x.k}, c { m = 2 } }, ${b.o}], o { c = 5, c { n = 4 } } }" + xy: {
+			"l": Array{Object{"c": Object{"m": Int(2)}}, Object{"c": Object{"n": Int(4)}}}, "o": Object{"c": Object{"n": Int(4)}},
+		},
 	} {
 		t.Run("not merge an object into the earlier ones if the key has another value in between: "+input, func(t *testing.T) {
 			got, err := ParseString(input)
@@ -1961,10 +1968,11 @@ func TestObjectsAfterOtherValuesOfTheKey(t *testing.T) {
 	merged := Object{"c": Object{"d": Object{"e": Int(1)}, "f": Object{"e": Int(1)}, "m": Int(2), "n": Int(4)}, "k": Int(3)}
 
 	for input, want := range map[string]Object{
-		"b = ${x}\nb { c = ${y}, c { m = 2 } }" + xy:                   merged,
-		"b = ${x}\nb { c { m = 2 }, c = ${y} }" + xy:                   merged,
-		"b { c { m = 2 } }\nb = ${a}\na { c = null, c { n = 4 } }":     {"c": Object{"m": Int(2), "n": Int(4)}},
-		"b = ${a} { k { m = 2 } }\na { k = 3, c = null, c { n = 4 } }": {"c": Object{"n": Int(4)}, "k": Object{"m": Int(2)}},
+		"b = ${x}\nb { c = ${y}, c { m = 2 } }" + xy:                                    merged,
+		"b = ${x}\nb { c { m = 2 }, c = ${y} }" + xy:                                    merged,
+		"b { c { m = 2 } }\nb = ${a}\na { c = null, c { n = 4 } }":                      {"c": Object{"m": Int(2), "n": Int(4)}},
+		"b = ${a} { k { m = 2 } }\na { k = 3, c = null, c { n = 4 } }":                  {"c": Object{"n": Int(4)}, "k": Object{"m": Int(2)}},
+		"b = ${z.c}\nz = ${a} ${d}\na { c = 5, c { m = 2 } }\nd { c = 5, c { n = 4 } }": {"m": Int(2), "n": Int(4)},
 	} {
 		t.Run("merge an object into the earlier ones if the key has no other value in between: "+input, func(t *testing.T) {
 			got, err := ParseString(input)
@@ -1987,7 +1995,7 @@ func TestSubstitutionPathsThroughUnresolvedValues(t *testing.T) {
 		for i := 0; i < 50; i++ {
 			got, err := ParseString(input)
 			assertNoError(t, err)
-			assertDeepEqual(t, got, expected)
+			assertDeepEqual(t, got.GetRoot(), expected.GetRoot())
 		}
 	}
 
@@ -2119,7 +2127,7 @@ func TestSubstitutionPathsWithQuotedKeys(t *testing.T) {
 func TestValuesReferredToMoreThanOnce(t *testing.T) {
 	t.Run("resolve, copy and merge a chain of values that refer to the previous one twice in linear time", func(t *testing.T) {
 		for _, format := range []string{"a%d = [${a%d}, ${a%d}]", "a%d = { l = ${a%d}, r = ${a%d} }", "a%d = ${a%d} { k = ${a%d} }"} {
-			input := "a0 = { x = [1, ${?nonExisting}] }"
+			input := "a0 = { x = [1, ${?nonExisting}], y = null, y { z = 1 } }"
 			for i := 1; i <= 40; i++ {
 				input += "\n" + fmt.Sprintf(format, i, i-1, i-1)
 			}
@@ -2142,6 +2150,13 @@ func TestValuesReferredToMoreThanOnce(t *testing.T) {
 					var unresolved *Config
 					if unresolved, err = ParseStringUnresolved("a40 = ${?nonExisting}"); err == nil {
 						_, err = config.WithFallback(unresolved).Resolve()
+					}
+				}
+				if err == nil {
+					// the object x overrides the array x in each place of a0
+					var current *Config
+					if current, err = ParseString(strings.Replace(input, "x = [1, ${?nonExisting}]", "x { z = 1 }", 1)); err == nil {
+						_, err = current.WithFallback(config).Resolve()
 					}
 				}
 				done <- err

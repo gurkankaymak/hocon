@@ -32,7 +32,7 @@ const (
 // Config stores the root of the configuration tree
 // and provides an API to retrieve configuration values with the path expressions
 type Config struct {
-	root Value
+	root Value // a markedRoot if an object in it overrides a value other than an object
 }
 
 // String method returns the string representation of the Config object
@@ -46,6 +46,10 @@ func (c *Config) String() string {
 
 // GetRoot method returns the root value of the configuration
 func (c *Config) GetRoot() Value {
+	if root, ok := c.root.(markedRoot); ok {
+		return root.Object
+	}
+
 	return c.root
 }
 
@@ -95,7 +99,9 @@ func (c *Config) GetConfigE(path string) (*Config, error) {
 		return nil, err
 	}
 
-	return object.ToConfig(), nil
+	marks, _ := c.marks().find(path).(Object)
+
+	return &Config{newRoot(object, marks)}, nil
 }
 
 // GetStringMap method finds the value at the given path and returns it as a map[string]Value
@@ -488,7 +494,7 @@ func (c *Config) Get(path string) Value {
 		return nil
 	}
 
-	return c.root.(Object).find(path)
+	return c.GetRoot().(Object).find(path)
 }
 
 // HasPath method returns true if a value exists at the given path, false otherwise,
@@ -499,17 +505,40 @@ func (c *Config) HasPath(path string) bool {
 
 // WithFallback method returns a new *Config (or the current config, if the given fallback doesn't get used)
 // 1. merges the values of the current and fallback *Configs, if the root of both of them are of type Object
-// for the same keys current values overrides the fallback values
+// for the same keys current values overrides the fallback values, an object is not merged with the one in the fallback
+// if its key has another value before it, e.g. "a = null, a { b = 1 }"
 // 2. if any of the *Configs has non-object root then returns the current *Config ignoring the fallback parameter
 func (c *Config) WithFallback(fallback *Config) *Config {
-	if current, ok := c.root.(Object); ok {
-		if fallbackObject, ok := fallback.root.(Object); ok {
-			// merged from copies, so that the result does not share any value with the two configs
-			return mergedObject(fallbackObject.copy(), current.copy()).ToConfig()
+	// merged from copies, so that the result does not share any value with the two configs
+	if current, ok := c.markedCopy().(Object); ok {
+		if fallbackObject, ok := fallback.markedCopy().(Object); ok {
+			m := newMerges()
+			merged := m.object(fallbackObject, current)
+
+			if !m.hasMarks && c.marks() == nil && fallback.marks() == nil {
+				return merged.ToConfig()
+			}
+
+			return &Config{newRoot(unmarking{}.unmark(merged))}
 		}
 	}
 
 	return c
+}
+
+// marks returns the marks of the root (see markedRoot), nil if it has none
+func (c *Config) marks() Object {
+	root, _ := c.root.(markedRoot)
+	return root.marks
+}
+
+// markedCopy returns a copy of the root with its marks in it
+func (c *Config) markedCopy() Value {
+	if marks := c.marks(); marks != nil {
+		return copyValue(newMerges().mark(c.GetRoot().(Object), marks))
+	}
+
+	return copyValue(c.root)
 }
 
 // Resolve method resolves the substitutions in the configuration tree, as the hocon spec
@@ -533,7 +562,7 @@ func (c *Config) Resolve() (*Config, error) {
 	}
 
 	// the resolution modifies the tree it resolves, so a copy is resolved for a failure to leave the config unchanged
-	resolved, err := resolveRoot(copyValue(c.root))
+	resolved, err := resolveRoot(c.markedCopy())
 	if err != nil {
 		return nil, err
 	}
@@ -653,6 +682,30 @@ func objectOf(value Value) (Object, bool) {
 	return object, ok
 }
 
+// marked returns the given object with the mark of the given value, if it has one
+func marked(object Object, value Value) Value {
+	if _, ok := value.(*valueWithAlternative); ok {
+		return &valueWithAlternative{value: null, alternative: object}
+	}
+
+	return object
+}
+
+// markedRoot is a root without its marks, which say that an object overrides a value other than an object,
+// and the marks, e.g. "a { b = null, b {} }" for "a { b = null, b { c = 1 }, d = 2 }"
+type markedRoot struct {
+	Object
+	marks Object
+}
+
+func newRoot(object, marks Object) Value {
+	if len(marks) == 0 {
+		return object
+	}
+
+	return markedRoot{Object: object, marks: marks}
+}
+
 // resetKeys are the resets of the next object of a concatenation (see resetsOf)
 type resetKeys struct{ Object }
 
@@ -725,10 +778,6 @@ func (o Object) find(path string) Value {
 	}
 
 	return withoutText(object[lastKey])
-}
-
-func (o Object) copy() Object {
-	return copyValue(o).(Object)
 }
 
 // copyValue deep-copies the values that the substitution resolution modifies in place
@@ -1051,7 +1100,7 @@ func (c concatenation) Type() Type           { return ConcatenationType }
 func (c concatenation) isConcatenable() bool { return true }
 func (c concatenation) containsObject() bool {
 	for _, value := range c {
-		if value != nil && value.Type() == ObjectType {
+		if _, ok := objectOf(value); ok {
 			return true
 		}
 	}

@@ -140,11 +140,8 @@ func (p *parser) parse() (*Config, error) {
 // resolveRoot resolves the given root, an object or an array, and returns the resolved one: the substitutions of an
 // array have no object to refer to, so only the environment variables can define them
 func resolveRoot(root Value) (Value, error) {
-	if object, ok := root.(Object); ok {
-		return object, resolveSubstitutions(object)
-	}
-
-	if err := resolveAcyclicSubstitutions(Object{}, newResolution(), root); err != nil {
+	object, _ := root.(Object)
+	if err := resolveSubstitutions(object, root); err != nil {
 		return nil, err
 	}
 
@@ -399,10 +396,13 @@ func processValueWithAlternative(root Object, withAlternative *valueWithAlternat
 		return err
 	}
 
-	if isObjectValue(value) && withAlternative.resets != Value(null) {
-		resolveFunc(appendWithResets(concatenation{value}, alternative, withAlternative.resets)) // normalize merges the objects
-	} else {
+	switch {
+	case isUndefined(value):
 		resolveFunc(alternative)
+	case isObjectValue(value) && withAlternative.resets != Value(null):
+		resolveFunc(appendWithResets(concatenation{value}, alternative, withAlternative.resets))
+	default:
+		resolveFunc(&valueWithAlternative{value: null, alternative: alternative})
 	}
 
 	return nil
@@ -516,7 +516,7 @@ func isSelfReferentialPosition(alternative Value) bool {
 // isObjectValue reports whether the given resolved value is an object, or a concatenation
 func isObjectValue(value Value) bool {
 	switch v := value.(type) {
-	case Object:
+	case Object, *valueWithAlternative: // only a mark is left of them after the resolution
 		return true
 	case concatenation:
 		for _, element := range v {
@@ -545,6 +545,10 @@ func processSubstitutionType(root Object, substitution *Substitution, r *resolut
 	if err != nil {
 		// nil for an optional substitution that is part of a cycle, which is undefined
 		return nil, handleCycle(substitution, err)
+	}
+
+	if isObjectValue(foundValue) {
+		return concatenation{foundValue}, nil // normalize leaves out its marks, which belong to the place of the object
 	}
 
 	if !isUndefined(foundValue) {
@@ -873,22 +877,37 @@ func isUndefined(value Value) bool {
 // resolves the remaining concatenations: objects are merged, arrays are appended
 // and string values are flattened into single String values
 func normalize(value Value) (Value, error) {
-	return normalization{}.normalize(value)
+	n := &normalization{done: map[containerID]normalized{}, unmarking: unmarking{}}
+
+	result, err := n.normalize(value)
+	if err != nil {
+		return nil, err
+	}
+
+	if object, ok := result.(Object); ok && n.hasMarks {
+		return newRoot(n.unmark(object)), nil
+	}
+
+	return result, nil
 }
 
 // normalization has the results of normalize for the arrays, objects and concatenations it has normalized (see
 // containerIDOf), a value that the resolution put in more than one place is normalized once
-type normalization map[containerID]normalized
+type normalization struct {
+	unmarking
+	done     map[containerID]normalized
+	hasMarks bool // whether there can be marks (see markedRoot) in the results
+}
 
 type normalized struct {
 	container Value // kept with its id, so that its memory is not reused for another container while the id is in use
 	result    Value
 }
 
-func (n normalization) normalize(value Value) (Value, error) {
+func (n *normalization) normalize(value Value) (Value, error) {
 	id, isContainer := containerIDOf(value)
 	if isContainer {
-		if done, ok := n[id]; ok {
+		if done, ok := n.done[id]; ok {
 			return done.result, nil
 		}
 	}
@@ -899,13 +918,22 @@ func (n normalization) normalize(value Value) (Value, error) {
 	}
 
 	if isContainer {
-		n[id] = normalized{container: value, result: result}
+		n.done[id] = normalized{container: value, result: result}
 	}
 
 	return result, nil
 }
 
-func (n normalization) normalizeValue(value Value) (Value, error) {
+// withoutMarks returns the given normalized value without the marks in it (see markedRoot)
+func (n *normalization) withoutMarks(value Value) Value {
+	if object, ok := objectOf(value); ok && n.hasMarks {
+		value, _ = n.unmark(object)
+	}
+
+	return value
+}
+
+func (n *normalization) normalizeValue(value Value) (Value, error) {
 	switch v := value.(type) {
 	case Object:
 		for key, element := range v {
@@ -931,7 +959,7 @@ func (n normalization) normalizeValue(value Value) (Value, error) {
 				return nil, err
 			}
 
-			if v[i] = withoutText(resolved); v[i] == nil {
+			if v[i] = n.withoutMarks(withoutText(resolved)); v[i] == nil {
 				containsNil = true
 			}
 		}
@@ -968,15 +996,27 @@ func (n normalization) normalizeValue(value Value) (Value, error) {
 		switch {
 		case len(result) == 0:
 			return nil, nil
+		case len(v) == 1: // the object of a substitution
+			return n.withoutMarks(result[0]), nil
 		case len(result) == 1:
 			return result[0], nil // a literal keeps its text here, for a concatenation that this one is a part of
 		case result.containsObject():
-			return mergeConcatenatedObjects(result)
+			return n.mergeConcatenatedObjects(result)
 		case result.containsArray():
 			return concatenateArrays(result)
 		default:
 			return flattenStrings(result), nil
 		}
+	case *valueWithAlternative: // a mark
+		result, err := n.normalize(v.alternative)
+		if err != nil {
+			return nil, err
+		}
+
+		n.hasMarks = true
+		object, _ := objectOf(result)
+
+		return &valueWithAlternative{value: null, alternative: object}, nil
 	default:
 		return value, nil
 	}
@@ -985,26 +1025,29 @@ func (n normalization) normalizeValue(value Value) (Value, error) {
 // mergeConcatenatedObjects merges the objects of the given concatenation into a single
 // object (for the same keys the values of the later objects override the earlier ones),
 // the whitespaces between the concatenated values are ignored, any other value is invalid
-func mergeConcatenatedObjects(concat concatenation) (Value, error) {
-	merged, m := Object{}, merges{}
+func (n *normalization) mergeConcatenatedObjects(concat concatenation) (Value, error) {
+	var merged Value
+
+	m := newMerges()
 
 	for _, value := range concat {
-		if isWhitespaceString(value) {
-			continue
+		if _, ok := value.(resetKeys); ok || isWhitespaceString(value) {
+			continue // the next object has the resets in it
 		}
 
-		if resets, ok := value.(resetKeys); ok {
-			merged = without(merged, resets.Object)
-			continue
-		}
-
-		object, ok := value.(Object)
+		object, ok := objectOf(value)
 		if !ok {
 			return nil, invalidConcatenationError()
 		}
 
-		merged = m.object(merged, object)
+		if merged == nil {
+			merged = value
+		} else {
+			merged = m.value(merged, object)
+		}
 	}
+
+	n.hasMarks = n.hasMarks || m.hasMarks
 
 	return merged, nil
 }
@@ -1447,24 +1490,6 @@ func resetsAt(resets Value, keys []string) Value {
 	return resets
 }
 
-// without returns the given object without the given resets, the object is not modified
-func without(object, resets Object) Object {
-	result := make(Object, len(object))
-
-	for key, value := range object {
-		element, isObject := value.(Object)
-		if elementResets, ok := resets[key].(Object); ok && isObject {
-			value = without(element, elementResets)
-		}
-
-		if resets[key] != Value(null) {
-			result[key] = value
-		}
-	}
-
-	return result
-}
-
 // appendWithResets appends the given value to the given concatenation, after its resets if there are any
 func appendWithResets(concat concatenation, value, resets Value) concatenation {
 	if keys, ok := resets.(Object); ok {
@@ -1474,29 +1499,30 @@ func appendWithResets(concat concatenation, value, resets Value) concatenation {
 	return append(concat, value)
 }
 
-// mergedObject returns the new object merged into the existing one as mergeObjects merges them, but without modifying
-// either of them: the existing object is copied, and so is each object of it that an object is merged into, while the
-// other values stay shared. A config can have the same value in more than one place (see containerIDOf), merging into
-// it in place would change it in all of them, and copying whole objects before merging copies such a value once for
-// each place, which takes exponential time for a chain of objects that extend the previous one, e.g. "a2 = ${a1} { b = ${a1} }"
-func mergedObject(existing, new Object) Object {
-	return merges{}.object(existing, new)
-}
-
 // merges has the objects that a merge made, by the ids of the two objects it merged (see containerIDOf), so that the
 // same two objects in more than one place of the merged values are merged once
-type merges map[[2]containerID]merge
+type merges struct {
+	done     map[[2]containerID]merge
+	hasMarks bool // whether a merge made a mark
+}
 
 type merge struct {
 	existing, new Object // kept with their ids, so that their memory is not reused for other objects
 	merged        Object
 }
 
-func (m merges) object(existing, new Object) Object {
+func newMerges() *merges {
+	return &merges{done: map[[2]containerID]merge{}}
+}
+
+// object returns the new object merged into the existing one as mergeObjects merges them, but without modifying
+// either of them: the existing object is copied, and so is each object of it that an object is merged into, while the
+// other values stay shared.
+func (m *merges) object(existing, new Object) Object {
 	existingID, existingIsContainer := containerIDOf(existing)
 	newID, newIsContainer := containerIDOf(new)
 	if existingIsContainer && newIsContainer {
-		if done, ok := m[[2]containerID{existingID, newID}]; ok {
+		if done, ok := m.done[[2]containerID{existingID, newID}]; ok {
 			return done.merged
 		}
 	}
@@ -1517,7 +1543,7 @@ func (m merges) object(existing, new Object) Object {
 	}
 
 	if existingIsContainer && newIsContainer {
-		m[[2]containerID{existingID, newID}] = merge{existing: existing, new: new, merged: merged}
+		m.done[[2]containerID{existingID, newID}] = merge{existing: existing, new: new, merged: merged}
 	}
 
 	return merged
@@ -1525,25 +1551,89 @@ func (m merges) object(existing, new Object) Object {
 
 // value returns the value of a key that is defined with the existing value and then again with the new one, as
 // overrideValue does, but without modifying the existing value
-func (m merges) value(existing, new Value) Value {
+func (m *merges) value(existing, new Value) Value {
 	switch v := new.(type) {
 	case Object:
-		if object, ok := existing.(Object); ok {
-			return m.object(object, v)
-		}
-
 		if object, ok := objectOf(existing); ok {
-			return &valueWithAlternative{value: null, alternative: m.object(object, v)}
+			return marked(m.object(object, v), existing)
 		}
 
-		if !isUnresolved(existing) {
-			return v // without the null of overrideValue, as the config can be a resolved one
-		}
+		m.hasMarks = true
 	case *valueWithAlternative:
 		return &valueWithAlternative{value: m.value(existing, v.value), alternative: v.alternative, resets: v.resets}
 	}
 
 	return overrideValue(existing, new) // it does not modify the existing value in the other cases
+}
+
+// mark returns the given object with the given marks in it. It does not modify the object.
+func (m *merges) mark(object, marks Object) Object {
+	id, hasMarks := containerIDOf(marks)
+	if !hasMarks {
+		return object
+	}
+
+	objectID, _ := containerIDOf(object)
+	if done, ok := m.done[[2]containerID{id, objectID}]; ok {
+		return done.merged
+	}
+
+	result := shallowCopy(object).(Object)
+
+	for key, mark := range marks {
+		if element, ok := object[key].(Object); ok { // the root of a config can be modified, so it can be another value
+			elementMarks, _ := objectOf(mark)
+			result[key] = marked(m.mark(element, elementMarks), mark)
+		}
+	}
+
+	m.done[[2]containerID{id, objectID}] = merge{existing: marks, new: object, merged: result}
+
+	return result
+}
+
+// unmarking has the results of unmark, by the ids of the objects
+type unmarking map[containerID]unmarked
+
+type unmarked struct {
+	object        Object // kept with its id, so that its memory is not reused for another object
+	result, marks Object
+}
+
+// unmark returns the given object without the marks in it, and the marks. It does not modify the object.
+func (u unmarking) unmark(object Object) (result, marks Object) {
+	id, ok := containerIDOf(object)
+	if !ok {
+		return object, nil // it is empty
+	}
+
+	if done, ok := u[id]; ok {
+		return done.result, done.marks
+	}
+
+	result = object
+
+	for key, value := range object {
+		element, ok := objectOf(value)
+		if !ok {
+			continue
+		}
+
+		element, elementMarks := u.unmark(element)
+		if _, isMarked := value.(*valueWithAlternative); !isMarked && elementMarks == nil {
+			continue
+		}
+
+		if marks == nil {
+			result, marks = shallowCopy(object).(Object), Object{}
+		}
+
+		result[key], marks[key] = element, marked(elementMarks, value)
+	}
+
+	u[id] = unmarked{object: object, result: result, marks: marks}
+
+	return result, marks
 }
 
 // selfReference returns the optional substitution of the field whose value is being parsed, e.g. ${?a.b} for the value
