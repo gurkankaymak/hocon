@@ -217,11 +217,15 @@ func TestParseString(t *testing.T) {
 }
 
 func TestParseResource(t *testing.T) {
-	t.Run("return error if there is an error in the os.Open(path) method", func(t *testing.T) {
-		got, err := ParseResource("nonExistPath")
-		expectedError := fmt.Errorf("could not parse resource: open nonExistPath: no such file or directory")
-		assertError(t, err, expectedError)
-		assertNil(t, got)
+	t.Run("return an error if the resource cannot be read", func(t *testing.T) {
+		for path, want := range map[string]string{
+			"nonExistPath": "could not parse resource: open nonExistPath: no such file or directory",
+			"testdata":     "could not parse resource: read testdata: is a directory",
+		} {
+			got, err := ParseResource(path)
+			assertError(t, err, errors.New(want))
+			assertNil(t, got)
+		}
 	})
 
 	t.Run("parse and return a pointer to the config if there is no error", func(t *testing.T) {
@@ -252,7 +256,7 @@ func TestParseStringUnresolved(t *testing.T) {
 }
 
 func TestParseResourceUnresolved(t *testing.T) {
-	t.Run("return error if there is an error in the os.Open(path) method", func(t *testing.T) {
+	t.Run("return an error if the resource cannot be read", func(t *testing.T) {
 		got, err := ParseResourceUnresolved("nonExistPath")
 		expectedError := fmt.Errorf("could not parse resource: open nonExistPath: no such file or directory")
 		assertError(t, err, expectedError)
@@ -3155,6 +3159,48 @@ func TestParseIncludedResource(t *testing.T) {
 		got, err := ParseString(fmt.Sprintf(`include "%s"`, link))
 		assertError(t, err, fmt.Errorf("could not parse resource: open %s: too many levels of symbolic links", link))
 		assertNil(t, got)
+	})
+
+	t.Run("treat a directory as a file that does not exist", func(t *testing.T) {
+		dir := t.TempDir()
+		assertNoError(t, os.Mkdir(dir+"/app", 0o700))
+
+		got, err := ParseString(fmt.Sprintf(`include "%s/app"`, dir))
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{}})
+
+		got, err = ParseString(fmt.Sprintf(`include required("%s/app")`, dir))
+		assertError(t, err, fmt.Errorf("could not parse resource: read %s/app: is a directory", dir))
+		assertNil(t, got)
+
+		assertNoError(t, os.WriteFile(dir+"/app.conf", []byte("a = 1"), 0o600))
+
+		got, err = ParseString(fmt.Sprintf(`include required("%s/app")`, dir))
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": Int(1)}})
+	})
+
+	t.Run("return an error if the files include each other", func(t *testing.T) {
+		dir := t.TempDir()
+
+		for file, text := range map[string]string{
+			"self.conf":  "a = 1\ninclude \"self.conf\"",
+			"main.conf":  `include "one.conf"`,
+			"one.conf":   `include required("two.conf")`,
+			"two.conf":   `include "three.conf"`,
+			"three.conf": "a = 1\n  include \"one\"",
+		} {
+			assertNoError(t, os.WriteFile(dir+"/"+file, []byte(text), 0o600))
+		}
+
+		for file, want := range map[string]string{
+			"self.conf": "invalid value! at: 2:9, include cycle: DIR/self.conf -> DIR/self.conf",
+			"main.conf": "invalid value! at: DIR/three.conf:2:11, include cycle: DIR/one.conf -> DIR/two.conf -> DIR/three.conf -> DIR/one.conf",
+		} {
+			got, err := ParseResource(dir + "/" + file)
+			assertError(t, err, errors.New(strings.ReplaceAll(want, "DIR", dir)))
+			assertNil(t, got)
+		}
 	})
 
 	t.Run("return an error if a file that the included file requires does not exist", func(t *testing.T) {

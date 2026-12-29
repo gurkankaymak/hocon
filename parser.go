@@ -1,6 +1,7 @@
 package hocon
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,6 +47,7 @@ type parser struct {
 	path                    []string // the keys of the field whose value is being parsed
 	includePrefix           []string // the path of the object that the parsed file is included in
 	keyRest                 string   // the start of the next key if the scanner read it as part of a number, e.g. "5" in "1.5 = a"
+	includeChain            []string // the files from the top-level one to the parsed one, each includes the next one
 }
 
 func newParser(src io.Reader) *parser {
@@ -55,10 +57,15 @@ func newParser(src io.Reader) *parser {
 	return &parser{scanner: s, filepath: currWd, rootDir: currWd}
 }
 
-func newFileParser(src *os.File) *parser {
-	s := newScanner(src)
+func newFileParser(filePath string) (*parser, error) {
+	content, err := os.ReadFile(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("could not parse resource: %w", err)
+	}
 
-	return &parser{scanner: s, filepath: src.Name(), rootDir: path.Dir(src.Name())}
+	s := newScanner(bytes.NewReader(content))
+
+	return &parser{scanner: s, filepath: filePath, rootDir: path.Dir(filePath), includeChain: []string{filePath}}, nil
 }
 
 func newScanner(src io.Reader) *scanner.Scanner {
@@ -97,24 +104,24 @@ func ParseStringUnresolved(input string) (*Config, error) {
 // ParseResource parses the resource at the given path, creates the configuration tree and
 // returns a pointer to the Config, returns the error if any error occurs while parsing
 func ParseResource(path string) (*Config, error) {
-	file, err := os.Open(path)
+	parser, err := newFileParser(path)
 	if err != nil {
-		return nil, fmt.Errorf("could not parse resource: %w", err)
+		return nil, err
 	}
 
-	return newFileParser(file).parse()
+	return parser.parse()
 }
 
 // ParseResourceUnresolved parses the resource at the given path like ParseResource,
 // but does not resolve the substitutions, so that the values of another config
 // (e.g. a fallback config) can be used to resolve them later with the Resolve method
 func ParseResourceUnresolved(path string) (*Config, error) {
-	file, err := os.Open(path)
+	parser, err := newFileParser(path)
 	if err != nil {
-		return nil, fmt.Errorf("could not parse resource: %w", err)
+		return nil, err
 	}
 
-	return newFileParser(file).parseUnresolved()
+	return parser.parseUnresolved()
 }
 
 func (p *parser) parse() (*Config, error) {
@@ -1629,11 +1636,9 @@ func (p *parser) parseIncludedResource() (Object, error) {
 	var notExistErr error
 
 	for _, includePath := range includePaths {
-		file, err := os.Open(includePath)
+		includeParser, err := newFileParser(includePath)
 		if err != nil {
-			err = fmt.Errorf("could not parse resource: %w", err)
-
-			if !errors.Is(err, os.ErrNotExist) {
+			if !errors.Is(err, os.ErrNotExist) && !isDirectory(includePath) {
 				return nil, err
 			}
 
@@ -1644,7 +1649,7 @@ func (p *parser) parseIncludedResource() (Object, error) {
 			continue
 		}
 
-		object, err := p.parseIncludedFile(file)
+		object, err := p.parseIncludedFile(includeParser)
 		if err != nil {
 			return nil, err
 		}
@@ -1661,15 +1666,23 @@ func (p *parser) parseIncludedResource() (Object, error) {
 	return includedObject, nil
 }
 
-// parseIncludedFile parses the given file into an Object, inheriting the root directory of the current parser
-func (p *parser) parseIncludedFile(file *os.File) (includedObject Object, err error) {
-	defer func() {
-		if closingErr := file.Close(); closingErr != nil {
-			err = closingErr
-		}
-	}()
+func isDirectory(path string) bool {
+	info, err := os.Stat(path)
 
-	includeParser := newFileParser(file)
+	return err == nil && info.IsDir()
+}
+
+// parseIncludedFile parses the given file into an Object, inheriting the root directory of the current parser
+func (p *parser) parseIncludedFile(includeParser *parser) (includedObject Object, err error) {
+	includeParser.includeChain = append(append([]string(nil), p.includeChain...), includeParser.filepath)
+
+	for i, file := range p.includeChain {
+		if file == includeParser.filepath {
+			cycle := strings.Join(includeParser.includeChain[i:], " -> ")
+			return nil, invalidValueError("include cycle: "+cycle, p.scanner.Line, p.scanner.Column)
+		}
+	}
+
 	includeParser.rootDir = p.rootDir
 	// the included object is the value of the object being parsed, at its path
 	includeParser.includePrefix = append([]string(nil), p.path...)
@@ -1685,7 +1698,7 @@ func (p *parser) parseIncludedFile(file *os.File) (includedObject Object, err er
 
 	var parseErr *ParseError
 	if errors.As(err, &parseErr) && parseErr.file == "" { // otherwise it is in a file that this one includes
-		parseErr.file = file.Name()
+		parseErr.file = includeParser.filepath
 	}
 
 	return includedObject, err
