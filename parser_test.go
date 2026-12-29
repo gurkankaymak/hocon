@@ -3141,6 +3141,18 @@ func TestSubstitutionsOfFilesIncludedInObjects(t *testing.T) {
 		assertDeepEqual(t, got, &Config{Object{"a": Array{Int(1)}, "o": Object{"s": Object{"c": Int(1)}}, "x": Object{"c": Int(1)}}})
 	})
 
+	t.Run("quote a key with special characters in the path of a substitution of the included file", func(t *testing.T) {
+		included := t.TempDir() + "/included.conf"
+		assertNoError(t, os.WriteFile(included, []byte(`z = ${"x:y"}`), 0o600))
+
+		config, err := ParseStringUnresolved(fmt.Sprintf("a { include \"%s\" }", included))
+		assertNoError(t, err)
+		assertEquals(t, config.String(), `{a:{z:${a."x:y"}}}`)
+
+		_, err = config.Resolve()
+		assertError(t, err, errors.New(`could not resolve substitution: ${"x:y"} to a value`))
+	})
+
 	t.Run("return an error if a substitution of the included file refers to its own field, which is in the object", func(t *testing.T) {
 		got, err := ParseString("z = 5\na { include \"testdata/include-in-object-cycle.conf\" }")
 		assertError(t, err, errors.New("detected substitution cycle: ${a.z}"))

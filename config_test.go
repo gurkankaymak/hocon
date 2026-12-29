@@ -1393,6 +1393,18 @@ func TestSubstitution_String(t *testing.T) {
 		got := substitution.String()
 		assertEquals(t, got, "${?a}")
 	})
+
+	for input, want := range map[string]string{
+		`"a:b" = [1], "a:b" += 2`: `{"a:b":[1], "a:b":${?"a:b"}[2]}`,
+		`a { "b " += 1 }`:         `{a:{"b ":${?a."b "}[1]}}`,
+		`a { "" += 1 }`:           `{a:{"":${?a.""}[1]}}`,
+		`"a\u0007" += 1`:          `{"a\u0007":${?"a\u0007"}[1]}`,
+		`a_b.c-1 += 1`:            `{"a_b":{c-1:${?a_b.c-1}[1]}}`,
+	} {
+		t.Run("quote only the keys with special characters: "+input, func(t *testing.T) {
+			assertUnresolvedString(t, input, want)
+		})
+	}
 }
 
 func TestValueWithAlternative_String(t *testing.T) {

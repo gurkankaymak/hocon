@@ -990,15 +990,15 @@ type Substitution struct {
 	prefix int
 }
 
-// substitutionOf returns the substitution with the given keys, its path quotes the keys that contain periods
+// substitutionOf returns the substitution with the given keys, its path quotes the keys with special characters
 func substitutionOf(keys []string, optional bool) *Substitution {
 	quoted := make([]string, len(keys))
 	needsKeys := false
 
 	for i, key := range keys {
 		quoted[i] = key
-		if key == "" || strings.Contains(key, dotToken) {
-			quoted[i], needsKeys = strconv.Quote(key), true
+		if key == "" || strings.TrimFunc(key, isAdjacentKeyRune) != "" {
+			quoted[i], needsKeys = quoteString(key), true
 		}
 	}
 
