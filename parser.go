@@ -399,8 +399,8 @@ func processValueWithAlternative(root Object, withAlternative *valueWithAlternat
 	switch {
 	case isUndefined(value):
 		resolveFunc(alternative)
-	case isObjectValue(value) && withAlternative.resets != Value(null):
-		resolveFunc(appendWithResets(concatenation{value}, alternative, withAlternative.resets))
+	case isObjectValue(value):
+		resolveFunc(concatenation{value, alternative})
 	default:
 		resolveFunc(&valueWithAlternative{value: null, alternative: alternative})
 	}
@@ -627,21 +627,55 @@ func handleCycle(substitution *Substitution, err error) error {
 
 // lookupPath returns the (not yet resolved) value at the given keys inside the given value, following the values on
 // the way as they would be resolved, but without resolving any of them, so a path can also refer to a sibling value
-// that is defined through the same substitution, e.g. ${service.host} inside "service = ${base} { url = ${service.host} }":
-//   - a substitution is followed to the value it refers to, a missing required one is an error
-//   - a value with alternative is looked into as it resolves: the alternative if it is defined, merged into the
-//     original value if it is an object
-//   - the object parts of a concatenation are searched as they are merged after the resolution
-//
-// when more than one value is found at the keys, the later values override (or merge into) the earlier ones
+// that is defined through the same substitution, e.g. ${service.host} inside "service = ${base} { url = ${service.host} }"
 func lookupPath(root Object, value Value, keys []string, r *resolution) (Value, error) {
-	if len(keys) == 0 || value == nil {
+	for ; len(keys) > 0; keys = keys[1:] {
+		object, ok := objectOf(value)
+		if !ok {
+			break
+		}
+
+		value = object[keys[0]]
+	}
+
+	if len(keys) == 0 {
 		return value, nil
+	}
+
+	value, err := resolvePath(root, value, keys, r)
+
+	for _, key := range keys {
+		object, _ := objectOf(value)
+		value = object[key]
+	}
+
+	return value, err
+}
+
+// resolvePath returns what the given value resolves to with only the value at the given keys in it, which is not resolved
+func resolvePath(root Object, value Value, keys []string, r *resolution) (Value, error) {
+	if value == nil {
+		return nil, nil
+	}
+
+	if len(keys) == 0 {
+		// in a definition, so that a merge neither modifies it nor makes it look back to an earlier value
+		found := definition{Value: value}
+		for key := range r.lookBacks {
+			found = definition{Value: found, key: key}
+		}
+
+		return found, nil
 	}
 
 	switch v := value.(type) {
 	case Object:
-		return lookupPath(root, v[keys[0]], keys[1:], r)
+		element, err := resolvePath(root, v[keys[0]], keys[1:], r)
+		if err != nil || element == nil {
+			return Object{}, err
+		}
+
+		return Object{keys[0]: element}, nil
 	case *Substitution:
 		if v == nil { // undefined, see processSubstitution
 			return nil, nil
@@ -654,72 +688,75 @@ func lookupPath(root Object, value Value, keys []string, r *resolution) (Value, 
 
 		defer done()
 
-		target, kind, err := substitutionTarget(root, v, r)
-		if err != nil || kind != objectValue {
-			return nil, handleCycle(v, err)
-		}
-
-		found, err := lookupPath(root, target, keys, r)
+		target, err := substitutionTarget(root, v, r)
 		if err != nil {
 			return nil, handleCycle(v, err)
 		}
 
-		return found, nil
-	case *valueWithAlternative:
-		if previous, ok := r.previousForSelfReference(v); ok {
-			return lookupPath(root, previous, keys, r)
+		path, err := resolvePath(root, target, keys, r)
+		if err != nil {
+			return nil, handleCycle(v, err)
 		}
 
-		kind, err := kindOf(root, newDefinition(v), r)
+		return unmarkPath(path, keys), nil
+	case *valueWithAlternative:
+		if previous, ok := r.previousForSelfReference(v); ok {
+			return resolvePath(root, previous, keys, r)
+		}
+
+		alternative, err := resolvePath(root, newDefinition(v), keys, r)
 		if err != nil {
 			return nil, err
 		}
 
-		switch kind {
-		case undefinedValue:
-			return lookupPath(root, v.value, keys, r)
-		case objectValue:
-			return lookupValueWithObjectAlternative(root, v, keys, r)
-		default:
-			return nil, nil // the alternative overrides the original value with a value that has no keys
+		if _, isObject := objectOf(alternative); alternative != nil && !isObject {
+			return alternative, nil // it overrides the original value
 		}
+
+		original, err := resolvePath(root, v.value, keys, r)
+		if err != nil {
+			return nil, err
+		}
+
+		return overridden(original, alternative), nil
 	case concatenation:
-		var found, resets Value
+		if len(v) == 1 {
+			path, err := resolvePath(root, v[0], keys, r)
+			return unmarkPath(path, keys), err
+		}
+
+		var path, other Value
 
 		for _, element := range v {
-			if ofNext, ok := element.(resetKeys); ok {
-				resets = resetsAt(ofNext.Object, keys)
-				continue
-			}
-
-			elementValue, err := lookupPath(root, element, keys, r)
+			elementPath, err := resolvePath(root, element, keys, r)
 			if err != nil {
 				return nil, err
 			}
 
-			found, resets = overriddenBy(found, elementValue, resets), nil
+			if _, isObject := objectOf(elementPath); isObject {
+				path = overridden(path, elementPath)
+			} else if elementPath != nil {
+				other = elementPath
+			}
 		}
 
-		return found, nil
+		if path == nil {
+			return other, nil
+		}
+
+		return path, nil
 	case definition:
 		defer r.lookBack(v.key)()
 
-		found, err := lookupPath(root, v.Value, keys, r)
-		if err != nil || found == nil {
-			return nil, err
-		}
-
-		return definition{Value: found, key: v.key}, nil
+		return resolvePath(root, v.Value, keys, r)
 	default:
-		return nil, nil // a value other than an object has no keys
+		return value, nil // it has no keys
 	}
 }
 
-// overriddenBy returns the value at a path that has the given values in two definitions of a key on the path, or in two
-// objects of a concatenation: the later one overrides, or is merged into, the earlier one, except into the given resets
-// (see resetsAt). Each of them can be nil.
-func overriddenBy(earlier, later, resets Value) Value {
-	if earlier == nil || later == nil && resets == Value(null) {
+// overridden returns the earlier value of a key overridden with the later one, each can be nil
+func overridden(earlier, later Value) Value {
+	if earlier == nil {
 		return later
 	}
 
@@ -727,127 +764,110 @@ func overriddenBy(earlier, later, resets Value) Value {
 		return earlier
 	}
 
-	// wrapped, as they are not two definitions of one key, the later one does not look back to the earlier one
-	return &valueWithAlternative{value: definition{Value: earlier}, alternative: definition{Value: later}, resets: resets}
+	return overrideValue(earlier, later)
 }
 
-// valueKind is what a value resolves to, as far as looking into it is concerned
-type valueKind int
+// unmarkPath removes the marks from the result of resolvePath for the given keys
+func unmarkPath(path Value, keys []string) Value {
+	if len(keys) == 0 {
+		return definition{Value: concatenation{path}} // normalize removes them from the value at the last key
+	}
 
-const (
-	undefinedValue valueKind = iota // an unresolved optional substitution, or a concatenation of only such values
-	objectValue                     // an object, or a concatenation that is merged into one
-	otherValue
-)
+	object, ok := objectOf(path)
+	if !ok {
+		return path
+	}
 
-// kindOf returns what the given value resolves to, following its substitutions without resolving it
-func kindOf(root Object, value Value, r *resolution) (valueKind, error) {
+	for key, value := range object {
+		object[key] = unmarkPath(value, keys[1:])
+	}
+
+	return object
+}
+
+// isDefined reports whether the given value resolves to a value, following its substitutions without resolving it.
+// An unresolved optional substitution, or a concatenation of only such values, is not defined.
+func isDefined(root Object, value Value, r *resolution) (bool, error) {
 	switch v := value.(type) {
 	case nil:
-		return undefinedValue, nil
-	case Object:
-		return objectValue, nil
+		return false, nil
 	case *Substitution:
 		if v == nil { // undefined, see processSubstitution
-			return undefinedValue, nil
+			return false, nil
 		}
 
 		done, ok := r.visit(v)
 		if !ok {
-			return undefinedValue, &cycleError{substitution: v}
+			return false, &cycleError{substitution: v}
 		}
 
 		defer done()
 
-		_, kind, err := substitutionTarget(root, v, r)
+		target, err := substitutionTarget(root, v, r)
 		if err != nil {
-			return undefinedValue, handleCycle(v, err)
+			return false, handleCycle(v, err)
 		}
 
-		return kind, nil
+		return target != nil, nil
 	case *valueWithAlternative:
 		if previous, ok := r.previousForSelfReference(v); ok {
-			return kindOf(root, previous, r)
+			return isDefined(root, previous, r)
 		}
 
-		kind, err := kindOf(root, newDefinition(v), r)
-		if err != nil || kind != undefinedValue {
-			return kind, err
+		if defined, err := isDefined(root, newDefinition(v), r); err != nil || defined {
+			return defined, err
 		}
 
-		return kindOf(root, v.value, r)
+		return isDefined(root, v.value, r)
 	case definition:
 		defer r.lookBack(v.key)()
 
-		return kindOf(root, v.Value, r)
+		return isDefined(root, v.Value, r)
 	case concatenation:
-		kind := undefinedValue
-
 		for _, element := range v {
-			elementKind, err := kindOf(root, element, r)
-			if err != nil || elementKind == objectValue {
-				return elementKind, err
-			}
-
-			if elementKind == otherValue {
-				kind = otherValue
+			if defined, err := isDefined(root, element, r); err != nil || defined {
+				return defined, err
 			}
 		}
 
-		return kind, nil
+		return false, nil
 	default:
-		return otherValue, nil
+		return true, nil
 	}
 }
 
-// lookupValueWithObjectAlternative looks into a value with alternative whose alternative is an object, which is merged
-// into the original value: the later values found in the alternative override (or merge into) the ones in the original
-// value, the self-references in the alternative refer to the previous value of the key (see processValueWithAlternative)
-func lookupValueWithObjectAlternative(root Object, withAlternative *valueWithAlternative, keys []string, r *resolution) (Value, error) {
-	found, err := lookupPath(root, withAlternative.value, keys, r)
-	if err != nil {
-		return nil, err
-	}
-
-	foundInAlternative, err := lookupPath(root, newDefinition(withAlternative), keys, r)
-	if err != nil {
-		return nil, err
-	}
-
-	return overriddenBy(found, foundInAlternative, resetsAt(withAlternative.resets, keys)), nil
-}
-
-// substitutionTarget returns the value the given substitution refers to and what that resolves to: the value in the
-// configuration if it is defined there, otherwise the environment variable, and a missing required substitution is an
-// error. The caller marks the substitution as visited.
-func substitutionTarget(root Object, substitution *Substitution, r *resolution) (Value, valueKind, error) {
+// substitutionTarget returns the value the given substitution refers to: the value in the configuration if it is
+// defined there, otherwise the environment variable. A missing optional substitution has none, and a missing required
+// one is an error.
+func substitutionTarget(root Object, substitution *Substitution, r *resolution) (Value, error) {
 	target, err := lookupPath(root, root, substitution.pathKeys(), r)
 	if err != nil {
-		return nil, undefinedValue, err
+		return nil, err
 	}
 
-	kind, err := kindOf(root, target, r)
-	if err != nil || kind != undefinedValue {
-		return target, kind, err
+	if defined, err := isDefined(root, target, r); err != nil || defined {
+		return target, err
 	}
 
 	if substitution.prefix > 0 {
 		// the target is the substitution with the path from the root of the config (see Substitution.prefix)
 		unprefixed := substitution.unprefixed()
-		kind, err := kindOf(root, unprefixed, r)
+		if defined, err := isDefined(root, unprefixed, r); err != nil || defined {
+			return unprefixed, err
+		}
 
-		return unprefixed, kind, err
+		return nil, nil
 	}
 
 	if env, ok := os.LookupEnv(strings.Join(substitution.pathKeys(), dotToken)); ok {
-		return String(env), otherValue, nil
+		return String(env), nil
 	}
 
 	if !substitution.optional {
-		return nil, undefinedValue, errors.New("could not resolve substitution: " + substitution.String() + " to a value")
+		return nil, errors.New("could not resolve substitution: " + substitution.String() + " to a value")
 	}
 
-	return nil, undefinedValue, nil
+	return nil, nil
 }
 
 // isUndefined reports whether normalize removes the given resolved value: an unresolved optional
@@ -1031,8 +1051,8 @@ func (n *normalization) mergeConcatenatedObjects(concat concatenation) (Value, e
 	m := newMerges()
 
 	for _, value := range concat {
-		if _, ok := value.(resetKeys); ok || isWhitespaceString(value) {
-			continue // the next object has the resets in it
+		if isWhitespaceString(value) {
+			continue
 		}
 
 		object, ok := objectOf(value)
@@ -1040,7 +1060,7 @@ func (n *normalization) mergeConcatenatedObjects(concat concatenation) (Value, e
 			return nil, invalidConcatenationError()
 		}
 
-		if merged == nil {
+		if _, isMarked := value.(*valueWithAlternative); isMarked || merged == nil {
 			merged = value
 		} else {
 			merged = m.value(merged, object)
@@ -1401,18 +1421,14 @@ func overrideValue(existing, new Value) Value {
 			return &valueWithAlternative{value: null, alternative: v}
 		}
 
-		return newValueWithAlternative(existing, v)
-	case *Substitution, concatenation:
-		return newValueWithAlternative(existing, v)
+		return &valueWithAlternative{value: existing, alternative: v}
+	case *Substitution, concatenation, definition:
+		return &valueWithAlternative{value: existing, alternative: v}
 	case *valueWithAlternative:
-		return &valueWithAlternative{value: overrideValue(existing, v.value), alternative: v.alternative, resets: v.resets}
+		return &valueWithAlternative{value: overrideValue(existing, v.value), alternative: v.alternative}
 	default:
 		return new
 	}
-}
-
-func newValueWithAlternative(value, alternative Value) *valueWithAlternative {
-	return &valueWithAlternative{value: value, alternative: alternative, resets: resetsOf(alternative)}
 }
 
 func isUnresolved(value Value) bool {
@@ -1422,81 +1438,6 @@ func isUnresolved(value Value) bool {
 	default:
 		return false
 	}
-}
-
-// resetsOf returns the keys that the given value sets to something other than an object before their object, as null in
-// an object, e.g. { c: null } for { c = 1, c { a = 2 } }, or nil if there are none. The object of such a key is not merged
-// into an earlier one.
-func resetsOf(value Value) Value {
-	resets := Object{}
-	if addResets(resets, value, map[containerID]bool{}); len(resets) == 0 {
-		return nil
-	}
-
-	return resets
-}
-
-// addResets adds the resets of the given value to the given ones, and reports whether the value itself is reset. It
-// checks an object without resets once, as the values can share it (see containerIDOf).
-func addResets(resets Object, value Value, withoutResets map[containerID]bool) bool {
-	switch v := value.(type) {
-	case Object:
-		id, _ := containerIDOf(v)
-		if withoutResets[id] {
-			return false
-		}
-
-		for key, element := range v {
-			elementResets, ok := resets[key].(Object)
-			if !ok {
-				elementResets = Object{}
-			}
-
-			if resets[key] == Value(null) || addResets(elementResets, element, withoutResets) {
-				resets[key] = null
-			} else if len(elementResets) > 0 {
-				resets[key] = elementResets
-			}
-		}
-
-		withoutResets[id] = len(resets) == 0
-	case concatenation:
-		for _, element := range v {
-			addResets(resets, element, withoutResets)
-		}
-	case *valueWithAlternative:
-		category := concatenationCategoryOf(v.value)
-		if category != concatenatesObjects && category != concatenatesAnything {
-			return true
-		}
-
-		return addResets(resets, v.value, withoutResets) || addResets(resets, v.alternative, withoutResets)
-	}
-
-	return false
-}
-
-// resetsAt returns the given resets for the value at the given keys, null if one of the keys is reset
-func resetsAt(resets Value, keys []string) Value {
-	for _, key := range keys {
-		object, ok := resets.(Object)
-		if !ok {
-			break
-		}
-
-		resets = object[key]
-	}
-
-	return resets
-}
-
-// appendWithResets appends the given value to the given concatenation, after its resets if there are any
-func appendWithResets(concat concatenation, value, resets Value) concatenation {
-	if keys, ok := resets.(Object); ok {
-		concat = append(concat, resetKeys{keys})
-	}
-
-	return append(concat, value)
 }
 
 // merges has the objects that a merge made, by the ids of the two objects it merged (see containerIDOf), so that the
@@ -1560,7 +1501,7 @@ func (m *merges) value(existing, new Value) Value {
 
 		m.hasMarks = true
 	case *valueWithAlternative:
-		return &valueWithAlternative{value: m.value(existing, v.value), alternative: v.alternative, resets: v.resets}
+		return &valueWithAlternative{value: m.value(existing, v.value), alternative: v.alternative}
 	}
 
 	return overrideValue(existing, new) // it does not modify the existing value in the other cases
@@ -1808,7 +1749,6 @@ func (p *parser) checkAndConcatenate(object Object, key string) (bool, error) {
 		if withAlternative, ok := lastValue.(*valueWithAlternative); ok {
 			// the key is defined again on this line, the rest of the line belongs to the new value
 			withAlternative.alternative = concatenate(withAlternative.alternative, lastConsumedWhitespaces, value)
-			withAlternative.resets = resetsOf(withAlternative.alternative)
 		} else {
 			object[key] = concatenate(lastValue, lastConsumedWhitespaces, value)
 		}
@@ -1899,11 +1839,6 @@ func concatenate(lastValue Value, whitespaces string, value Value) Value {
 	object, isObject := value.(Object)
 	if lastObject, ok := last.(Object); ok && isObject {
 		mergeObjects(lastObject, object)
-
-		if isConcatenation { // the merged object is appended again, with its resets
-			return appendWithResets(lastConcatenation[:len(lastConcatenation)-1], lastObject, resetsOf(lastObject))
-		}
-
 		return lastValue
 	}
 
@@ -1915,10 +1850,6 @@ func concatenate(lastValue Value, whitespaces string, value Value) Value {
 	// makes it defined even if its other parts are undefined optional substitutions, e.g. b in "b = ""${?x}" is ""
 	if whitespaces != "" {
 		lastConcatenation = append(lastConcatenation, String(whitespaces))
-	}
-
-	if isObject {
-		return appendWithResets(lastConcatenation, object, resetsOf(object))
 	}
 
 	return append(lastConcatenation, value)

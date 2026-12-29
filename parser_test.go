@@ -1980,12 +1980,6 @@ func TestObjectsAfterOtherValuesOfTheKey(t *testing.T) {
 			assertDeepEqual(t, got.GetObject("b"), want)
 		})
 	}
-
-	t.Run("find the replaced keys of an object in each place of the object", func(t *testing.T) {
-		object := Object{"c": &valueWithAlternative{value: null, alternative: Object{"m": Int(2)}}}
-		got := resetsOf(Object{"a": object, "b": object})
-		assertDeepEqual(t, got, Object{"a": Object{"c": null}, "b": Object{"c": null}})
-	})
 }
 
 func TestSubstitutionPathsThroughUnresolvedValues(t *testing.T) {
@@ -2062,6 +2056,66 @@ func TestSubstitutionPathsThroughUnresolvedValues(t *testing.T) {
 		}})
 	})
 
+	for input, c := range map[string]Value{
+		"b = ${x}\nb.c = 5":                                     Int(5),
+		"b = ${x}\nb.c = null":                                  null,
+		"b = ${x}\nb.c = text":                                  String("text"),
+		"b = ${x}\nb.c = [5]":                                   Array{Int(5)},
+		"b = ${x}\nb.c = ${five}":                               Int(5),
+		"b = ${x} { c = 5 }":                                    Int(5),
+		"b = ${z}\nz = ${x}\nb.c = 5":                           Int(5),
+		"b = ${x}\nb.c = ${five}\nb.c { m = 2 }":                Object{"m": Int(2)},
+		"b = ${x} { c = ${five} } { c { m = 2 } }":              Object{"m": Int(2)},
+		"b = ${x}\nb = { c = null } ${y}":                       Object{"n": Int(4)},
+		"b = ${x}\nb = ${b} { c = null } ${y}":                  Object{"n": Int(4)},
+		"b = ${x}\nb = ${z}\nz { c = null, c { m = 2 } }":       Object{"d": Int(1), "m": Int(2)},
+		"b = ${y}\nb = ${z}\nz = ${w} { c { m = 2 } }\nw.c = 5": Object{"m": Int(2), "n": Int(4)},
+		"b = ${x} { c { m = 2 } }":                              Object{"d": Int(1), "m": Int(2)},
+		"b = ${x}\nb = ${y} { c { m = 2 } }":                    Object{"d": Int(1), "m": Int(2), "n": Int(4)},
+		"b = ${z}\nz = ${x}\nz = ${y}":                          Object{"d": Int(1), "n": Int(4)},
+		"b = ${z}\nz = ${x}\nz = ${z} ${y}":                     Object{"d": Int(1), "n": Int(4)},
+		"b = ${z}\nz = ${x}\nz = ${?nonExisting}":               Object{"d": Int(1)},
+		"b = ${z}\nz = ${?nonExisting}${x}":                     Object{"d": Int(1)},
+		"b = ${z}\nz = ${?w} { c { m = 2 } }\nw = ${?z}":        Object{"m": Int(2)},
+		"b = ${?z} { c { d = 1 } }\nz = ${?b} { c { m = 2 } }":  Object{"d": Int(1), "m": Int(2)},
+		"b = { c { d = 1 } } ${?z}\nz = { c { m = 2 } } ${?b}":  Object{"d": Int(1), "m": Int(2)},
+	} {
+		t.Run("find the same values before and after the keys on the path are resolved: "+input, func(t *testing.T) {
+			found := Array{c}
+			for _, key := range []string{"d", "m", "n"} {
+				if object, ok := c.(Object); ok && object[key] != nil {
+					found = append(found, object[key])
+				}
+			}
+
+			// a is resolved before b, and r after it
+			const references = "[${b.c}, ${?b.c.d}, ${?b.c.m}, ${?b.c.n}]"
+			got, err := ParseString(input + "\na = " + references + "\nr = " + references + "\nx { c { d = 1 } }\ny { c { n = 4 } }\nfive = 5")
+			assertNoError(t, err)
+			assertDeepEqual(t, got.Get("b.c"), c)
+			assertDeepEqual(t, got.GetArray("a"), found)
+			assertDeepEqual(t, got.GetArray("r"), found)
+		})
+	}
+
+	for _, input := range []string{
+		"b = ${?nonExisting}",
+		"b = ${?z}\nz = ${?nonExisting}${?nonExisting}",
+		"b { c = 1 }\nb = ${?nonExisting} ${?nonExisting}",
+		"b { c = 1 }\nb = ${z}\nz = text",
+		"b = ${nonExisting}\nb = ${z}\nz = text",
+		"b = ${TEST_ENV}",
+		"b { c = 1 }\nb = ${?TEST_ENV}\nTEST_ENV = ${?nonExisting}${?nonExisting}",
+	} {
+		t.Run("omit an optional path that goes through a value other than an object: "+input, func(t *testing.T) {
+			t.Setenv("TEST_ENV", "test")
+			got, err := ParseString(input + "\nA = ${?b.c}\nr = ${?b.c}")
+			assertNoError(t, err)
+			assertNil(t, got.Get("A"))
+			assertNil(t, got.Get("r"))
+		})
+	}
+
 	t.Run("resolve an optional path through a substitution inside an array", func(t *testing.T) {
 		parseRepeatedly(t, "arr = [${?b.c}]\nb = ${d}\nd = { c = 1 }\nx = ${arr}", &Config{Object{
 			"arr": Array{Int(1)},
@@ -2071,17 +2125,30 @@ func TestSubstitutionPathsThroughUnresolvedValues(t *testing.T) {
 		}})
 	})
 
-	t.Run("return an error if a path goes through a required substitution that cannot be resolved", func(t *testing.T) {
-		for i := 0; i < 50; i++ {
-			got, err := ParseString("a = ${nonExisting}\nx = ${a.c}")
-			assertError(t, err, errors.New("could not resolve substitution: ${nonExisting} to a value"))
-			assertNil(t, got)
-		}
-	})
+	for input, path := range map[string]string{
+		"b = ${nonExisting}":                   "nonExisting",
+		"b { c = 1 }\nb = ${nonExisting}":      "nonExisting",
+		"b = { c = 1 } ${nonExisting}":         "nonExisting",
+		"b = ${x}\nx { c = ${nonExisting} }":   "nonExisting",
+		"b = ${x}\nb.c = 5\nx { c { d = 1 } }": "b.c.d",
+	} {
+		t.Run("return an error if a required path cannot be resolved: "+input, func(t *testing.T) {
+			for _, key := range []string{"a", "r"} {
+				got, err := ParseString(input + "\n" + key + " = ${b.c.d}")
+				assertError(t, err, errors.New("could not resolve substitution: ${"+path+"} to a value"))
+				assertNil(t, got)
+			}
+		})
+	}
 
 	t.Run("return an error if the substitutions of a path refer to each other", func(t *testing.T) {
-		for i := 0; i < 50; i++ {
-			got, err := ParseString("a = ${b}\nb = ${a}\nx = ${a.c}")
+		for _, input := range []string{
+			"a = ${b}\nb = ${a}\nx = ${a.c}",
+			"a = ${b.c}\nb = ${x}\nx = ${b}",
+			"a = ${b.c}\nb = ${x}\nx = ${y}\ny = ${x}",
+			"a = ${b.c}\nb = { c = 1 } ${x}\nx.c = ${b.c}",
+		} {
+			got, err := ParseString(input)
 			if err == nil || !strings.HasPrefix(err.Error(), "detected substitution cycle: ") {
 				t.Fatalf("expected a substitution cycle error, got: %v", err)
 			}
@@ -2961,6 +3028,15 @@ func TestSubstitutionsOfFilesIncludedInObjects(t *testing.T) {
 				"n": Object{"u": Int(1), "v": Int(1)},
 			},
 		}})
+	})
+
+	t.Run("find a path through the substitutions of the included file", func(t *testing.T) {
+		included := t.TempDir() + "/included.conf"
+		assertNoError(t, os.WriteFile(included, []byte("s = ${x}\nu = ${?nonExisting}"), 0o600))
+
+		got, err := ParseString(fmt.Sprintf("a = [${o.s.c}, ${?o.u.c}]\no { include \"%s\" }\nx { c = 1 }", included))
+		assertNoError(t, err)
+		assertDeepEqual(t, got, &Config{Object{"a": Array{Int(1)}, "o": Object{"s": Object{"c": Int(1)}}, "x": Object{"c": Int(1)}}})
 	})
 
 	t.Run("return an error if a substitution of the included file refers to its own field, which is in the object", func(t *testing.T) {

@@ -656,7 +656,6 @@ func rawString(value Value) string {
 type valueWithAlternative struct {
 	value       Value // null if the alternative is an object that overrides a value other than an object
 	alternative Value
-	resets      Value // the keys of the original value that the alternative is not merged into
 }
 
 func (s *valueWithAlternative) Type() Type { return valueWithAlternativeType }
@@ -705,9 +704,6 @@ func newRoot(object, marks Object) Value {
 
 	return markedRoot{Object: object, marks: marks}
 }
-
-// resetKeys are the resets of the next object of a concatenation (see resetsOf)
-type resetKeys struct{ Object }
 
 // Object represents an object node in the configuration tree
 type Object map[string]Value
@@ -833,7 +829,7 @@ func (c copies) copy(value Value) Value {
 
 		result = concat
 	case *valueWithAlternative:
-		return &valueWithAlternative{value: c.copy(v.value), alternative: c.copy(v.alternative), resets: v.resets}
+		return &valueWithAlternative{value: c.copy(v.value), alternative: c.copy(v.alternative)}
 	default:
 		return value
 	}
