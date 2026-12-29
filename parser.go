@@ -146,6 +146,7 @@ func resolveRoot(root Value) (Value, error) {
 
 func (p *parser) parseUnresolved() (*Config, error) {
 	p.advance()
+	p.consumeComments()
 
 	if p.scanner.TokenText() == arrayStartToken {
 		array, err := p.extractArray()
@@ -153,19 +154,37 @@ func (p *parser) parseUnresolved() (*Config, error) {
 			return nil, err
 		}
 
+		p.consumeComments()
+
+		if token := p.scanner.TokenText(); token != "" {
+			return nil, invalidArrayError("invalid token "+token, p.scanner.Line, p.scanner.Column)
+		}
+
 		return &Config{root: array}, nil
 	}
 
+	object, err := p.extractRootObject()
+	if err != nil {
+		return nil, err
+	}
+
+	return &Config{root: object}, nil
+}
+
+// extractRootObject returns an error if anything other than comments follows the object
+func (p *parser) extractRootObject() (Object, error) {
 	object, err := p.extractObject()
 	if err != nil {
 		return nil, err
 	}
 
+	p.consumeComments()
+
 	if token := p.scanner.TokenText(); token != "" {
 		return nil, invalidObjectError("invalid token "+token, p.scanner.Line, p.scanner.Column)
 	}
 
-	return &Config{root: object}, nil
+	return object, nil
 }
 
 func (p *parser) advance() {
@@ -1112,6 +1131,11 @@ func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
 			}
 		}
 
+		if isComment(text, p.scanner.Peek()) { // the separator, or the object, can follow on another line
+			p.consumeComments()
+			text = p.scanner.TokenText()
+		}
+
 		p.scanner.Mode = mode
 		isNestedObjectPath := text == dotToken || text == objectStartToken
 
@@ -1651,12 +1675,13 @@ func (p *parser) parseIncludedFile(includePath string) (includedObject Object, e
 	includeParser.includePrefix = append([]string(nil), p.path...)
 	includeParser.path = append([]string(nil), p.path...)
 	includeParser.advance()
+	includeParser.consumeComments()
 
 	if includeParser.scanner.TokenText() == arrayStartToken {
 		return nil, invalidValueError("included file cannot contain an array as the root value", p.scanner.Line, p.scanner.Column)
 	}
 
-	return includeParser.extractObject()
+	return includeParser.extractRootObject()
 }
 
 func (p *parser) checkAndConcatenate(object Object, key string) (bool, error) {

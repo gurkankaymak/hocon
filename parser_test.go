@@ -2184,6 +2184,48 @@ func TestComments(t *testing.T) {
 		assertDeepEqual(t, got, &Config{Object{"a": Int(1), "b": Object{"c": String("x y")}}})
 	})
 
+	for input, want := range map[string]Value{
+		"# comment\n{ a = 1 }":                       Object{"a": Int(1)},
+		"\n// comment\n\n  # comment\n{\n  a = 1\n}": Object{"a": Int(1)},
+		"{ a = 1 } # comment":                        Object{"a": Int(1)},
+		"{ a = 1 }// comment\n\n# comment\n":         Object{"a": Int(1)},
+		"# comment\n{} # comment":                    Object{},
+		"# comment\n[1] # comment\n":                 Array{Int(1)},
+	} {
+		t.Run("skip the comments around the root: "+input, func(t *testing.T) {
+			got, err := ParseString(input)
+			assertNoError(t, err)
+			assertDeepEqual(t, got, &Config{want})
+		})
+	}
+
+	for input, want := range map[string]Object{
+		"a # comment\n= 1 b":                       {"a": String("1 b")},
+		"{ \"a\"// comment\n: 1 }":                 {"a": Int(1)},
+		"a # comment\n+= 1":                        {"a": Array{Int(1)}},
+		"a.b # comment\n\n  // comment\n{ c = 1 }": {"a": Object{"b": Object{"c": Int(1)}}},
+		"1.5 # comment\n= 1":                       {"1": Object{"5": Int(1)}},
+	} {
+		t.Run("skip the comments between a key and its separator or object: "+input, func(t *testing.T) {
+			got, err := ParseString(input)
+			assertNoError(t, err)
+			assertDeepEqual(t, got, &Config{want})
+		})
+	}
+
+	for input, want := range map[string]error{
+		"# comment\n{ a = 1 } # comment\nb = 2": invalidObjectError("invalid token b", 3, 1),
+		"[1] # comment\nb = 2":                  invalidArrayError("invalid token b", 2, 1),
+		"a # comment\nb = 1":                    invalidKeyValueSeparatorError("a", "b", 2, 1),
+		"a # comment\n.b = 1":                   leadingPeriodError(2, 1),
+	} {
+		t.Run("return an error for the text after a comment: "+input, func(t *testing.T) {
+			got, err := ParseString(input)
+			assertError(t, err, want)
+			assertNil(t, got)
+		})
+	}
+
 	t.Run("parse the object if a comment contains the '//' characters", func(t *testing.T) {
 		got, err := ParseString("key: {\n    # //\n    name: {\n        name: value\n    }\n}")
 		assertNoError(t, err)
@@ -2501,7 +2543,7 @@ func TestConcatenatedKeys(t *testing.T) {
 	}
 
 	for input, want := range map[string]error{
-		"a//b = 1":    invalidKeyValueSeparatorError("a", "/", 1, 2),
+		"a//b = 1":    invalidKeyValueSeparatorError("a", "", 1, 9),
 		"a b\nc = 1":  invalidKeyValueSeparatorError("a b", "c", 2, 1),
 		"a \"\\q\"=1": invalidQuotedStringError(`"\q"`, 1, 3),
 	} {
@@ -3122,6 +3164,30 @@ func TestParseIncludedResource(t *testing.T) {
 			got, err := ParseString(fmt.Sprintf(include, absPath))
 			assertNoError(t, err)
 			assertDeepEqual(t, got, &Config{Object{"a": Int(1), "b": Int(2)}})
+		}
+	})
+
+	t.Run("accept only comments around the root object of the included file", func(t *testing.T) {
+		included := t.TempDir() + "/included.conf"
+
+		for input, want := range map[string]error{
+			"# comment\n{ a = 1 }\n# comment\n": nil,
+			"# comment\n{ a = 1 }\nb = 2":       invalidObjectError("invalid token b", 3, 1),
+			"{ a = 1 }, b = 2":                  invalidObjectError("invalid token ,", 1, 10),
+			"# comment\n[1]":                    invalidValueError("included file cannot contain an array as the root value", 1, 9),
+		} {
+			assertNoError(t, os.WriteFile(included, []byte(input), 0o600))
+
+			got, err := ParseString(fmt.Sprintf(`include "%s"`, included))
+			if want != nil {
+				assertError(t, err, want)
+				assertNil(t, got)
+
+				continue
+			}
+
+			assertNoError(t, err)
+			assertDeepEqual(t, got, &Config{Object{"a": Int(1)}})
 		}
 	})
 
