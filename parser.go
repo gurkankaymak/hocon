@@ -1629,16 +1629,23 @@ func (p *parser) parseIncludedResource() (Object, error) {
 	var notExistErr error
 
 	for _, includePath := range includePaths {
-		object, err := p.parseIncludedFile(includePath)
+		file, err := os.Open(includePath)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				if notExistErr == nil {
-					notExistErr = err
-				}
+			err = fmt.Errorf("could not parse resource: %w", err)
 
-				continue
+			if !errors.Is(err, os.ErrNotExist) {
+				return nil, err
 			}
 
+			if notExistErr == nil {
+				notExistErr = err
+			}
+
+			continue
+		}
+
+		object, err := p.parseIncludedFile(file)
+		if err != nil {
 			return nil, err
 		}
 
@@ -1654,15 +1661,8 @@ func (p *parser) parseIncludedResource() (Object, error) {
 	return includedObject, nil
 }
 
-// parseIncludedFile parses the file at the given path into an Object, inheriting the
-// root directory of the current parser, the returned error wraps os.ErrNotExist if
-// the file does not exist
-func (p *parser) parseIncludedFile(includePath string) (includedObject Object, err error) {
-	file, err := os.Open(includePath)
-	if err != nil {
-		return nil, fmt.Errorf("could not parse resource: %w", err)
-	}
-
+// parseIncludedFile parses the given file into an Object, inheriting the root directory of the current parser
+func (p *parser) parseIncludedFile(file *os.File) (includedObject Object, err error) {
 	defer func() {
 		if closingErr := file.Close(); closingErr != nil {
 			err = closingErr
@@ -1685,7 +1685,7 @@ func (p *parser) parseIncludedFile(includePath string) (includedObject Object, e
 
 	var parseErr *ParseError
 	if errors.As(err, &parseErr) && parseErr.file == "" { // otherwise it is in a file that this one includes
-		parseErr.file = includePath
+		parseErr.file = file.Name()
 	}
 
 	return includedObject, err

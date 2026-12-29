@@ -3148,6 +3148,37 @@ func TestParseIncludedResource(t *testing.T) {
 		assertNil(t, object)
 	})
 
+	t.Run("return an error if the file exists but cannot be opened, even if the include token is not required", func(t *testing.T) {
+		link := t.TempDir() + "/link.conf"
+		assertNoError(t, os.Symlink(link, link))
+
+		got, err := ParseString(fmt.Sprintf(`include "%s"`, link))
+		assertError(t, err, fmt.Errorf("could not parse resource: open %s: too many levels of symbolic links", link))
+		assertNil(t, got)
+	})
+
+	t.Run("return an error if a file that the included file requires does not exist", func(t *testing.T) {
+		dir := t.TempDir()
+
+		for file, text := range map[string]string{
+			"outer.conf": `include "inner.conf"`,
+			"inner.conf": "a = 1\ninclude required(\"missing.conf\")",
+			"inner.json": `{ "b": 2 }`,
+		} {
+			assertNoError(t, os.WriteFile(dir+"/"+file, []byte(text), 0o600))
+		}
+
+		expectedError := fmt.Errorf("could not parse resource: open %s/missing.conf: no such file or directory", dir)
+
+		for _, file := range []string{"inner.conf", "outer.conf", "inner"} {
+			for _, include := range []string{`include "%s/%s"`, `include required("%s/%s")`} {
+				got, err := ParseString(fmt.Sprintf(include, dir, file))
+				assertError(t, err, expectedError)
+				assertNil(t, got)
+			}
+		}
+	})
+
 	t.Run("resolve the classpath includes against the directory of the top-level parsed file", func(t *testing.T) {
 		got, err := ParseResource("testdata/cp-root.conf")
 		assertNoError(t, err)
