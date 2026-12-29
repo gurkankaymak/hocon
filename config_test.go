@@ -195,6 +195,14 @@ func TestGetString(t *testing.T) {
 		assertNoError(t, err)
 		assertEquals(t, conf.GetString("url"), "https://localhost/api")
 	})
+
+	t.Run("return the flattened strings of a config that is not resolved", func(t *testing.T) {
+		conf, err := ParseStringUnresolved(`a = "b" c 1.10, d = [x y], e { f = x y }`)
+		assertNoError(t, err)
+		assertEquals(t, conf.GetString("a"), "b c 1.10")
+		assertDeepEqual(t, conf.GetStringSlice("d"), []string{"x y"})
+		assertDeepEqual(t, conf.GetStringMapString("e"), map[string]string{"f": "x y"})
+	})
 }
 
 func TestGetInt(t *testing.T) {
@@ -1374,6 +1382,44 @@ func TestValueWithAlternative_String(t *testing.T) {
 		withAlt := valueWithAlternative{value: String("value"), alternative: &substitution}
 		got := withAlt.String()
 		assertEquals(t, got, "(value | ${a})")
+	})
+}
+
+func TestConcatenation_String(t *testing.T) {
+	for value, want := range map[string]string{
+		`"" x`:               `" x"`,
+		`"" ${?b}`:           `" "${?b}`,
+		`x "" "y z"`:         `"x  y z"`,
+		`[x y, "" z]`:        `["x y"," z"]`,
+		`"tru"e`:             `"true"`,
+		`60"s"`:              `"60s"`,
+		`1.10 on null ${?b}`: `"1.10 on null "${?b}`,
+		`${?b}1.10`:          `${?b}1.10`,
+
+		"{ x = 1 } ${?b}":          "{x:1} ${?b}",
+		"[1]  ${?b} [2]":           "[1]  ${?b} [2]",
+		"${?b} \t${?c}":            "${?b} \t${?c}",
+		"${?b}\"\"\"\n\"\"\"${?c}": `${?b}"\n"${?c}`,
+		`${?b}""${?c}`:             `${?b}""${?c}`,
+		`" "${?b}" "`:              `" "${?b}" "`,
+	} {
+		t.Run("return a string that is read as the same value: "+value, func(t *testing.T) {
+			config, err := ParseStringUnresolved("a = " + value)
+			assertNoError(t, err)
+			text := config.String()
+			assertEquals(t, text, "{a:"+want+"}")
+
+			resolved, err := config.Resolve()
+			assertNoError(t, err)
+			got, err := ParseString(text)
+			assertNoError(t, err)
+			assertDeepEqual(t, got, resolved)
+		})
+	}
+
+	t.Run("join the values before and after undefined ones", func(t *testing.T) {
+		var substitution *Substitution
+		assertEquals(t, concatenation{String("x y"), nil, substitution, Float32(1.5)}.String(), `"x y1.5"`)
 	})
 }
 

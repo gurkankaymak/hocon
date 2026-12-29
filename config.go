@@ -642,6 +642,10 @@ func (s String) isConcatenable() bool { return true }
 // rawString returns the content of the given value as a raw string, without the
 // quoting that the String method applies when rendering a value as hocon
 func rawString(value Value) string {
+	if concat, ok := value.(concatenation); ok {
+		value = flattenStrings(concat)
+	}
+
 	if str, ok := value.(String); ok {
 		return string(str)
 	}
@@ -1113,14 +1117,44 @@ func (c concatenation) containsArray() bool {
 
 	return false
 }
+
+// String joins neighbouring simple values
 func (c concatenation) String() string {
-	var builder strings.Builder
+	var parts []concatenation
 
 	for _, value := range c {
-		if !isUndefinedValue(value) {
-			builder.WriteString(value.String())
+		if isUndefinedValue(value) {
+			continue
+		}
+
+		if last := len(parts) - 1; last >= 0 && isSimpleValue(value) && isSimpleValue(parts[last][0]) {
+			parts[last] = append(parts[last], value)
+		} else {
+			parts = append(parts, concatenation{value})
 		}
 	}
 
+	var builder strings.Builder
+
+	for i, part := range parts {
+		value := part[0]
+		if len(part) > 1 {
+			value = flattenStrings(part)
+		}
+
+		text := value.String()
+		if i > 0 && i < len(parts)-1 && isUnquotedWhitespace(value) {
+			text = rawString(value) // an object cannot be followed by a quoted string
+		}
+
+		builder.WriteString(text)
+	}
+
 	return builder.String()
+}
+
+// isUnquotedWhitespace reports whether the given value needs no quotes between two other values, unlike "" and newlines
+func isUnquotedWhitespace(value Value) bool {
+	str, ok := value.(String)
+	return ok && str != "" && strings.Trim(string(str), " \t") == ""
 }

@@ -1180,15 +1180,23 @@ func flattenStrings(concat concatenation) Value {
 	var builder strings.Builder
 
 	for _, element := range concat {
-		switch element.(type) {
-		case String, Int, Float32, Float64, Boolean, Duration, Null, literal:
-			builder.WriteString(rawString(element))
-		default:
+		if !isSimpleValue(element) {
 			return concat
 		}
+
+		builder.WriteString(rawString(element))
 	}
 
 	return String(builder.String())
+}
+
+func isSimpleValue(value Value) bool {
+	switch value.(type) {
+	case String, Int, Float32, Float64, Boolean, Duration, Null, literal:
+		return true
+	default:
+		return false
+	}
 }
 
 func (p *parser) extractObject(isSubObject ...bool) (Object, error) {
