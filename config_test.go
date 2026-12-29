@@ -1185,7 +1185,7 @@ func TestFind(t *testing.T) {
 		assertNoError(t, err)
 		assertDeepEqual(t, config.Get("a"), Object{"b": Int(2)})
 		assertDeepEqual(t, config.Get("a.b"), Int(2))
-		assertEquals(t, config.String(), "{a:{b:2}}")
+		assertEquals(t, config.String(), "{a:null, a:{b:2}}")
 	})
 }
 
@@ -1276,7 +1276,26 @@ func TestObject_String(t *testing.T) {
 		assertEquals(t, Object{"a": substitution}.String(), "{}")
 		assertEquals(t, Array{nil, Int(1), substitution, Int(2)}.String(), "[1,2]")
 		assertEquals(t, (&Config{}).String(), "{}")
+
+		config, err := ParseStringUnresolved("a = ${?b}")
+		assertNoError(t, err)
+		assertEquals(t, config.WithFallback(&Config{Object{"a": substitution}}).String(), "{a:${?b}}")
 	})
+
+	for input, want := range map[string]string{
+		"a = 1, a = ${?b}":                    "{a:1, a:${?b}}",
+		"a = null, a = ${?b}":                 "{a:null, a:${?b}}",
+		"a = 1, a = ${?b}, a = ${a} 2":        `{a:1, a:${?b}, a:${a}" 2"}`,
+		"a = [1], a += 2":                     "{a:[1], a:${?a}[2]}",
+		"a { x = 1 }, a = ${?b}, a { y = 2 }": "{a:{x:1}, a:${?b}, a:{y:2}}",
+		"a = [{ x = 1, x = ${?b} }]":          "{a:[{x:1, x:${?b}}]}",
+		// the null hides the x of the earlier object
+		"a = ${?b}, a { x { y = 1 } }, a { x = 5, x { z = 2 } }": "{a:${?b}, a:{x:{y:1}}, a:{x:null, x:{z:2}}}",
+	} {
+		t.Run("write each definition of a key, so that the string is read as the same value: "+input, func(t *testing.T) {
+			assertUnresolvedString(t, input, want)
+		})
+	}
 
 	t.Run("quote only the strings and keys that are not letters, digits and '-' or that the parser reads as other values", func(t *testing.T) {
 		assertEquals(t, Object{"a": String("a-b")}.String(), "{a:a-b}")
@@ -1404,16 +1423,7 @@ func TestConcatenation_String(t *testing.T) {
 		`" "${?b}" "`:              `" "${?b}" "`,
 	} {
 		t.Run("return a string that is read as the same value: "+value, func(t *testing.T) {
-			config, err := ParseStringUnresolved("a = " + value)
-			assertNoError(t, err)
-			text := config.String()
-			assertEquals(t, text, "{a:"+want+"}")
-
-			resolved, err := config.Resolve()
-			assertNoError(t, err)
-			got, err := ParseString(text)
-			assertNoError(t, err)
-			assertDeepEqual(t, got, resolved)
+			assertUnresolvedString(t, "a = "+value, "{a:"+want+"}")
 		})
 	}
 

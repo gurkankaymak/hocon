@@ -722,23 +722,33 @@ func (o Object) String() string {
 
 	builder.WriteString(objectStartToken)
 
-	separator := ""
 	for key, value := range o {
-		if isUndefinedValue(value) {
-			continue
-		}
-
-		builder.WriteString(separator)
-		builder.WriteString(renderString(key))
-		builder.WriteString(colonToken)
-		builder.WriteString(value.String())
-
-		separator = ", "
+		writeDefinitions(&builder, key, value)
 	}
 
 	builder.WriteString(objectEndToken)
 
 	return builder.String()
+}
+
+// writeDefinitions writes each definition of the key
+func writeDefinitions(builder *strings.Builder, key string, value Value) {
+	if v, ok := value.(*valueWithAlternative); ok {
+		writeDefinitions(builder, key, v.value)
+		value = v.alternative
+	}
+
+	if isUndefinedValue(value) {
+		return
+	}
+
+	if builder.Len() > len(objectStartToken) {
+		builder.WriteString(", ")
+	}
+
+	builder.WriteString(renderString(key))
+	builder.WriteString(colonToken)
+	builder.WriteString(value.String())
 }
 
 // isUndefinedValue reports whether the given value of a config built in code is undefined: nil, or a nil substitution,

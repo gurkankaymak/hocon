@@ -74,6 +74,21 @@ func assertNil(t *testing.T, i interface{}) {
 	}
 }
 
+// assertUnresolvedString checks the string of an unresolved config, and that it is read as the same values
+func assertUnresolvedString(t *testing.T, input, expected string) {
+	t.Helper()
+	config, err := ParseStringUnresolved(input)
+	assertNoError(t, err)
+	text := config.String()
+	assertEquals(t, text, expected)
+
+	resolved, err := config.Resolve()
+	assertNoError(t, err)
+	got, err := ParseString(text)
+	assertNoError(t, err)
+	assertDeepEqual(t, got, resolved)
+}
+
 func advanceScanner(t *testing.T, parser *parser, target string) {
 	t.Helper()
 	for parser.scanner.TokenText() != target {
