@@ -1412,7 +1412,8 @@ func (p *parser) extractKey() (string, error) {
 		return "", leadingPeriodError(p.scanner.Line, p.scanner.Column)
 	}
 
-	if forbiddenCharacters[token] && !isAdjacentKeyRune(p.scanner.Peek()) { // "@a" is accepted
+	isAccepted := strings.Contains(`$^?!@*&\`, token) && isAdjacentKeyRune(p.scanner.Peek()) // e.g. "@a"
+	if forbiddenCharacters[token] && !isAccepted {
 		return "", invalidKeyError(token, p.scanner.Line, p.scanner.Column)
 	}
 

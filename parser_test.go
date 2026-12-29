@@ -2710,6 +2710,8 @@ func TestConcatenatedKeys(t *testing.T) {
 		"\"\"\"a \"b\n\"\"\" c.d = 1": {"a \"b\n c": Object{"d": Int(1)}},
 		"(a) { 'b (c)' = 1 }":         {"(a)": Object{"'b (c)'": Int(1)}},
 		"@a = 1":                      {"@a": Int(1)},
+		"$a = 1, ^a = 2, ?a = 3":      {"$a": Int(1), "^a": Int(2), "?a": Int(3)},
+		"!a = 1, *a = 2, &a.\\a = 3":  {"!a": Int(1), "*a": Int(2), "&a": Object{"\\a": Int(3)}},
 		"a.include = 1":               {"a": Object{"include": Int(1)}},
 	} {
 		t.Run(input, func(t *testing.T) {
@@ -2723,6 +2725,15 @@ func TestConcatenatedKeys(t *testing.T) {
 		"a//b = 1":    invalidKeyValueSeparatorError("a", "", 1, 9),
 		"a b\nc = 1":  invalidKeyValueSeparatorError("a b", "c", 2, 1),
 		"a \"\\q\"=1": invalidQuotedStringError(`"\q"`, 1, 3),
+
+		"a { b = 1 }}c = 2": invalidKeyError("}", 1, 12),
+		"a = [1],]b = 2":    invalidKeyError("]", 1, 9),
+		"a = 1\n{b = 2":     invalidKeyError("{", 2, 1),
+		"a = 1\n[b = 2":     invalidKeyError("[", 2, 1),
+		"a { ,b = 1 }":      invalidKeyError(",", 1, 5),
+		"a { :b = 1 }":      invalidKeyError(":", 1, 5),
+		"=b = 1":            invalidKeyError("=", 1, 1),
+		"a.+b = 1":          invalidKeyError("+", 1, 3),
 	} {
 		t.Run("return an error: "+input, func(t *testing.T) {
 			got, err := ParseString(input)
