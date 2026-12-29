@@ -21,12 +21,18 @@ func cannotParseError(value Value, targetType string) error {
 type ParseError struct {
 	errType string
 	message string
+	file    string // the path of the included file that has the error, empty if it is not in an included file
 	line    int
 	column  int
 }
 
 func (p *ParseError) Error() string {
-	return fmt.Sprintf("%s at: %d:%d, %s", p.errType, p.line, p.column, p.message)
+	position := fmt.Sprintf("%d:%d", p.line, p.column)
+	if p.file != "" {
+		position = p.file + ":" + position
+	}
+
+	return fmt.Sprintf("%s at: %s, %s", p.errType, position, p.message)
 }
 
 func parseError(errType, message string, line, column int) *ParseError {
@@ -78,8 +84,8 @@ func invalidQuotedStringError(token string, line, column int) *ParseError {
 	return parseError("invalid quoted string!", fmt.Sprintf("%s is not a valid JSON string, check its escape sequences", token), line, column)
 }
 
-func unclosedMultiLineStringError() *ParseError {
-	return parseError("unclosed multi-line string!", "", 0, 0)
+func unclosedMultiLineStringError(line, column int) *ParseError {
+	return parseError("unclosed multi-line string!", `the closing """ is missing`, line, column)
 }
 
 func missingCommaError(line, column int) *ParseError {

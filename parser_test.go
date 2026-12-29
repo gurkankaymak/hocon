@@ -423,7 +423,7 @@ func TestExtractObject(t *testing.T) {
 	t.Run("return the error if any error occurs in parseIncludedResource method", func(t *testing.T) {
 		parser := newParser(strings.NewReader(`{include "testdata/array.conf"}`))
 		parser.advance()
-		expectedErr := invalidValueError("included file cannot contain an array as the root value", 1, 10)
+		expectedErr := errors.New("invalid value! at: testdata/array.conf:1:1, included file cannot contain an array as the root value")
 		got, err := parser.extractObject()
 		assertError(t, err, expectedErr)
 		assertNil(t, got)
@@ -3109,7 +3109,7 @@ func TestParseIncludedResource(t *testing.T) {
 	t.Run("return an error if the included file contains an array as the value", func(t *testing.T) {
 		parser := newParser(strings.NewReader(`include "testdata/array.conf"`))
 		advanceScanner(t, parser, `"testdata/array.conf"`)
-		expectedError := invalidValueError("included file cannot contain an array as the root value", 1, 9)
+		expectedError := errors.New("invalid value! at: testdata/array.conf:1:1, included file cannot contain an array as the root value")
 		object, err := parser.parseIncludedResource()
 		assertError(t, err, expectedError)
 		assertNil(t, object)
@@ -3170,17 +3170,17 @@ func TestParseIncludedResource(t *testing.T) {
 	t.Run("accept only comments around the root object of the included file", func(t *testing.T) {
 		included := t.TempDir() + "/included.conf"
 
-		for input, want := range map[string]error{
-			"# comment\n{ a = 1 }\n# comment\n": nil,
-			"# comment\n{ a = 1 }\nb = 2":       invalidObjectError("invalid token b", 3, 1),
-			"{ a = 1 }, b = 2":                  invalidObjectError("invalid token ,", 1, 10),
-			"# comment\n[1]":                    invalidValueError("included file cannot contain an array as the root value", 1, 9),
+		for input, want := range map[string]string{
+			"# comment\n{ a = 1 }\n# comment\n": "",
+			"# comment\n{ a = 1 }\nb = 2":       "invalid config object! at: " + included + ":3:1, invalid token b",
+			"{ a = 1 }, b = 2":                  "invalid config object! at: " + included + ":1:10, invalid token ,",
+			"# comment\n[1]":                    "invalid value! at: " + included + ":2:1, included file cannot contain an array as the root value",
 		} {
 			assertNoError(t, os.WriteFile(included, []byte(input), 0o600))
 
 			got, err := ParseString(fmt.Sprintf(`include "%s"`, included))
-			if want != nil {
-				assertError(t, err, want)
+			if want != "" {
+				assertError(t, err, errors.New(want))
 				assertNil(t, got)
 
 				continue
@@ -3188,6 +3188,27 @@ func TestParseIncludedResource(t *testing.T) {
 
 			assertNoError(t, err)
 			assertDeepEqual(t, got, &Config{Object{"a": Int(1)}})
+		}
+	})
+
+	t.Run("return the path of the included file that has the error", func(t *testing.T) {
+		const includeOuter, includeInner = `include "outer.conf"`, `include "inner.conf"`
+
+		dir := t.TempDir()
+
+		for _, test := range []struct{ main, outer, inner, want string }{
+			{includeOuter, includeInner, "a = 1\n}", "invalid key! at: " + dir + `/inner.conf:2:1, "}" is a forbidden character in keys`},
+			{includeOuter, includeInner + "\n}", "a = 1", "invalid key! at: " + dir + `/outer.conf:2:1, "}" is a forbidden character in keys`},
+			{includeOuter + "\n}", includeInner, "a = 1", `invalid key! at: 2:1, "}" is a forbidden character in keys`},
+			{includeOuter, includeInner, "[1]", "invalid value! at: " + dir + "/inner.conf:1:1, included file cannot contain an array as the root value"},
+		} {
+			for file, text := range map[string]string{"main.conf": test.main, "outer.conf": test.outer, "inner.conf": test.inner} {
+				assertNoError(t, os.WriteFile(dir+"/"+file, []byte(text), 0o600))
+			}
+
+			got, err := ParseResource(dir + "/main.conf")
+			assertError(t, err, errors.New(test.want))
+			assertNil(t, got)
 		}
 	})
 
@@ -3731,10 +3752,10 @@ func TestExtractMultiLineString(t *testing.T) {
 	})
 
 	t.Run("return the unclosedMultiLineStringError if the multi line string is not closed", func(t *testing.T) {
-		parser := newParser(strings.NewReader(`"""abc"`))
+		parser := newParser(strings.NewReader("a: 1\nb: \"\"\"abc\"\nc: 2"))
 		advanceScanner(t, parser, `""`)
 		got, err := parser.extractMultiLineString()
-		assertError(t, err, unclosedMultiLineStringError())
+		assertError(t, err, unclosedMultiLineStringError(2, 4))
 		assertEquals(t, got, String(""))
 	})
 }

@@ -1678,10 +1678,17 @@ func (p *parser) parseIncludedFile(includePath string) (includedObject Object, e
 	includeParser.consumeComments()
 
 	if includeParser.scanner.TokenText() == arrayStartToken {
-		return nil, invalidValueError("included file cannot contain an array as the root value", p.scanner.Line, p.scanner.Column)
+		err = invalidValueError("included file cannot contain an array as the root value", includeParser.scanner.Line, includeParser.scanner.Column)
+	} else {
+		includedObject, err = includeParser.extractRootObject()
 	}
 
-	return includeParser.extractRootObject()
+	var parseErr *ParseError
+	if errors.As(err, &parseErr) && parseErr.file == "" { // otherwise it is in a file that this one includes
+		parseErr.file = includePath
+	}
+
+	return includedObject, err
 }
 
 func (p *parser) checkAndConcatenate(object Object, key string) (bool, error) {
@@ -2244,6 +2251,7 @@ func (p *parser) unquote(token string) (string, error) {
 }
 
 func (p *parser) extractMultiLineString() (String, error) {
+	line, column := p.scanner.Line, p.scanner.Column // Next invalidates them
 	p.scanner.Next()
 
 	adjacentQuoteCount := 0
@@ -2270,7 +2278,7 @@ func (p *parser) extractMultiLineString() (String, error) {
 		return String(multiLineBuilder.String()[:multiLineBuilder.Len()-3]), nil
 	}
 
-	return "", unclosedMultiLineStringError()
+	return "", unclosedMultiLineStringError(line, column)
 }
 
 func (p *parser) isTokenConcatenable(currentText string, peeked rune) bool {
