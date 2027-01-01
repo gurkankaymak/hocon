@@ -805,6 +805,7 @@ func TestGetDurationE(t *testing.T) {
 		"1e3 s":                  1000 * time.Second,
 		"-5 ms":                  -5 * time.Millisecond,
 		" 2 \t days \n":          48 * time.Hour,
+		"\uFEFF10\uFEFFs\uFEFF":  10 * time.Second,
 		"30":                     30 * time.Millisecond,
 		" 1.5 ":                  1500 * time.Microsecond,
 	} {
@@ -1430,6 +1431,7 @@ func TestConcatenation_String(t *testing.T) {
 		"{ x = 1 } ${?b}":          "{x:1} ${?b}",
 		"[1]  ${?b} [2]":           "[1]  ${?b} [2]",
 		"${?b} \t${?c}":            "${?b} \t${?c}",
+		"{ x = 1 }\u00A0${?b}":     "{x:1}\u00A0${?b}",
 		"${?b}\"\"\"\n\"\"\"${?c}": `${?b}"\n"${?c}`,
 		`${?b}""${?c}`:             `${?b}""${?c}`,
 		`" "${?b}" "`:              `" "${?b}" "`,

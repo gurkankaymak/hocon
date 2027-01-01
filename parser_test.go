@@ -2763,6 +2763,47 @@ func TestConcatenatedKeys(t *testing.T) {
 	})
 }
 
+func TestWhitespaces(t *testing.T) {
+	for _, whitespace := range []string{
+		"\u00A0", "\u2007", "\u202F", "\uFEFF", "\u1680", "\u2003", "\u3000", // the space separators and the byte order mark
+		"\u2028", "\u2029", "\v", "\f", "\x1C", "\x1D", "\x1E", "\x1F", " \u00A0\t",
+	} {
+		for input, want := range map[string]Object{
+			"_a_=_1_":               {"a": Int(1)},
+			"a = 1_# comment":       {"a": Int(1)},
+			"_\na {\n_b = 1\n_\n}_": {"a": Object{"b": Int(1)}},
+			"a = [_1_,_true_]":      {"a": Array{Int(1), Boolean(true)}},
+			"a = [_]\nb_{_}":        {"a": Array(nil), "b": Object{}},
+			"a_+=_\"x\"_":           {"a": Array{String("x")}},
+			"a = 1\nb =_${_a_}_":    {"a": Int(1), "b": Int(1)},
+			"a = 1_s":               {"a": Duration(time.Second)},
+
+			"a =_x_y_":                               {"a": String("x_y")},
+			"a_b = \"\"\"_x_\"\"\"":                  {"a_b": String("_x_")},
+			"a = [1]_[2]_${b}\nb = [3]":              {"a": Array{Int(1), Int(2), Int(3)}, "b": Array{Int(3)}},
+			"a = {x = 1}_${b}\nb = {y = 2}":          {"a": Object{"x": Int(1), "y": Int(2)}, "b": Object{"y": Int(2)}},
+			"a = [1]\nb = [2]\nc = ${a}_${b}_[3, 4]": {"a": Array{Int(1)}, "b": Array{Int(2)}, "c": Array{Int(1), Int(2), Int(3), Int(4)}},
+		} {
+			input = strings.ReplaceAll(input, "_", whitespace)
+
+			t.Run(fmt.Sprintf("%+q", input), func(t *testing.T) {
+				got, err := ParseString(input)
+				assertNoError(t, err)
+
+				expected := Object{}
+				for key, value := range want {
+					if text, ok := value.(String); ok {
+						value = String(strings.ReplaceAll(string(text), "_", whitespace))
+					}
+					expected[strings.ReplaceAll(key, "_", whitespace)] = value
+				}
+
+				assertDeepEqual(t, got, &Config{expected})
+			})
+		}
+	}
+}
+
 func TestQuotedStringEscapes(t *testing.T) {
 	t.Run("decode the escape sequences in quoted string values", func(t *testing.T) {
 		got, err := ParseString(`a = "one\ntwo\tthree\\four\/fiveé"`)

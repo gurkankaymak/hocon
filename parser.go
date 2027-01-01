@@ -197,7 +197,7 @@ func (p *parser) advance() {
 
 	var builder strings.Builder
 
-	for p.currentRune == '\t' || p.currentRune == ' ' {
+	for isWhitespace(p.currentRune) {
 		builder.WriteRune(p.currentRune)
 		p.currentRune = p.scanner.Scan()
 	}
@@ -1169,7 +1169,13 @@ func concatenateArrays(concat concatenation) (Value, error) {
 
 func isWhitespaceString(value Value) bool {
 	str, ok := value.(String)
-	return ok && strings.TrimSpace(string(str)) == ""
+	for _, ch := range str {
+		if !isWhitespace(ch) {
+			return false
+		}
+	}
+
+	return ok
 }
 
 // flattenStrings joins the parts of the given concatenation into a single String
@@ -2444,7 +2450,7 @@ func concatenationCategoryOf(value Value) concatenationCategory {
 				return concatenatesArrays
 			case *Substitution:
 			case String:
-				if strings.TrimSpace(string(element)) != "" { // ignore the whitespaces between the concatenated values
+				if !isWhitespaceString(element) { // ignore the whitespaces between the concatenated values
 					category = concatenatesSimpleValues
 				}
 			default:
@@ -2477,6 +2483,16 @@ func (p *parser) canConcatenate(lastValue Value, token string, peeked rune) bool
 	default:
 		return false
 	}
+}
+
+// isWhitespace reports whether the hocon spec defines the given character as a whitespace: the unicode separators
+// including the non-breaking spaces, the byte order mark, and some of the control characters
+func isWhitespace(ch rune) bool {
+	if ch <= unicode.MaxASCII { // without the lookup in the unicode table, most of the characters are here
+		return ch == ' ' || ch >= '\t' && ch <= '\r' || ch >= 0x1C && ch <= 0x1F
+	}
+
+	return unicode.Is(unicode.Z, ch) || ch == '\uFEFF'
 }
 
 func isBooleanString(token string) bool {
