@@ -462,8 +462,8 @@ func (c *Config) GetDurationE(path string) (time.Duration, error) {
 }
 
 func durationFromString(text string) (time.Duration, bool) {
-	number, unit := splitDuration(strings.TrimSpace(text))
-	number = strings.TrimSpace(number)
+	number, unit := splitDuration(strings.TrimFunc(text, isWhitespace))
+	number = strings.TrimFunc(number, isWhitespace)
 	if unit == 0 || strings.Contains(number, "_") {
 		return 0, false
 	}
@@ -1166,5 +1166,5 @@ func (c concatenation) String() string {
 // isUnquotedWhitespace reports whether the given value needs no quotes between two other values, unlike "" and newlines
 func isUnquotedWhitespace(value Value) bool {
 	str, ok := value.(String)
-	return ok && str != "" && strings.Trim(string(str), " \t") == ""
+	return ok && str != "" && isWhitespaceString(str) && !strings.ContainsAny(string(str), "\r\n")
 }
